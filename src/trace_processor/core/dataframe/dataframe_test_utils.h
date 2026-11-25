@@ -27,8 +27,9 @@
 #include "perfetto/base/compiler.h"
 #include "perfetto/base/logging.h"
 #include "src/trace_processor/containers/null_term_string_view.h"
-#include "src/trace_processor/core/dataframe/cursor.h"
-#include "src/trace_processor/core/dataframe/cursor_impl.h"  // IWYU pragma: keep
+#include "src/trace_processor/core/common/null_types.h"
+#include "src/trace_processor/core/common/storage_types.h"
+#include "src/trace_processor/core/common/value_fetcher.h"
 #include "src/trace_processor/core/dataframe/dataframe.h"
 #include "src/trace_processor/core/dataframe/specs.h"
 #include "test/gtest_and_gmock.h"
@@ -92,10 +93,9 @@ struct ValueVerifier : CellCallback {
                                     NullTermStringView,
                                     std::nullptr_t>;
 
-  template <typename Fetcher>
-  void Fetch(Cursor<Fetcher>* cursor, uint32_t col_count) {
+  void Fetch(const Dataframe& df, uint32_t row, uint32_t col_count) {
     for (uint32_t i = 0; i < col_count; ++i) {
-      cursor->Cell(i, *this);
+      df.GetCell(row, i, *this);
     }
   }
   void OnCell(int64_t value) { values.emplace_back(value); }
@@ -112,34 +112,59 @@ inline void VerifyData(
     Dataframe& df,
     uint64_t cols_bitmap,
     const std::vector<std::vector<ValueVerifier::ValueVariant>>& expected) {
-  std::vector<FilterSpec> filter_specs;
-  auto num_cols_selected =
-      static_cast<uint32_t>(PERFETTO_POPCOUNT(cols_bitmap));
-  ASSERT_OK_AND_ASSIGN(auto plan,
-                       df.PlanQuery(filter_specs, {}, {}, {}, cols_bitmap));
-
-  // Heap allocate to avoid potential stack overflows due to large cursor
-  // object.
-  auto cursor = std::make_unique<Cursor<TestRowFetcher>>();
-  df.PrepareCursor(std::move(plan), *cursor);
-
-  TestRowFetcher fetcher;
-  cursor->Execute(fetcher);
-
-  size_t row_index = 0;
-  for (const auto& row : expected) {
-    ValueVerifier verifier;
-    ASSERT_FALSE(cursor->Eof()) << "Cursor finished early at row " << row_index;
-    verifier.Fetch(&*cursor, num_cols_selected);
-    EXPECT_THAT(verifier.values, testing::ElementsAreArray(row))
-        << "Mismatch in data for row " << row_index;
-    cursor->Next();
-    row_index++;
+  std::vector<uint32_t> selected_cols;
+  for (uint32_t c = 0; c < df.column_count(); ++c) {
+    if (cols_bitmap & (uint64_t{1} << c)) {
+      selected_cols.push_back(c);
+    }
   }
-  ASSERT_TRUE(cursor->Eof()) << "Cursor has more rows than expected. Expected "
-                             << expected.size() << " rows.";
-  ASSERT_EQ(row_index, expected.size())
+  std::vector<uint32_t> sparse_pos(selected_cols.size(), 0);
+
+  ASSERT_EQ(df.row_count(), expected.size())
       << "Mismatch in number of rows processed.";
+  for (uint32_t row = 0; row < df.row_count(); ++row) {
+    ValueVerifier verifier;
+    for (size_t i = 0; i < selected_cols.size(); ++i) {
+      uint32_t col_idx = selected_cols[i];
+      const Column& col = df.column(col_idx);
+      if (col.null_storage.nullability().Is<SparseNull>()) {
+        const auto& nulls = col.null_storage.unchecked_get<SparseNull>();
+        if (!nulls.bit_vector.is_set(row)) {
+          verifier.OnCell(nullptr);
+        } else {
+          uint32_t pos = sparse_pos[i]++;
+          const Storage::DataPointer ptr = col.storage.data();
+          switch (ptr.index()) {
+            case StorageType::GetTypeIndex<Id>():
+              verifier.OnCell(pos);
+              break;
+            case StorageType::GetTypeIndex<Uint32>():
+              verifier.OnCell(Storage::CastDataPtr<Uint32>(ptr)[pos]);
+              break;
+            case StorageType::GetTypeIndex<Int32>():
+              verifier.OnCell(Storage::CastDataPtr<Int32>(ptr)[pos]);
+              break;
+            case StorageType::GetTypeIndex<Int64>():
+              verifier.OnCell(Storage::CastDataPtr<Int64>(ptr)[pos]);
+              break;
+            case StorageType::GetTypeIndex<Double>():
+              verifier.OnCell(Storage::CastDataPtr<Double>(ptr)[pos]);
+              break;
+            case StorageType::GetTypeIndex<String>():
+              verifier.OnCell(df.string_pool()->Get(
+                  Storage::CastDataPtr<String>(ptr)[pos]));
+              break;
+            default:
+              PERFETTO_FATAL("Invalid storage type");
+          }
+        }
+      } else {
+        df.GetCell(row, col_idx, verifier);
+      }
+    }
+    EXPECT_THAT(verifier.values, testing::ElementsAreArray(expected[row]))
+        << "Mismatch in data for row " << row;
+  }
 }
 
 template <typename... Args>
