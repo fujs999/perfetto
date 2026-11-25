@@ -17,18 +17,24 @@
 #ifndef SRC_TRACE_PROCESSOR_PERFETTO_SQL_ENGINE_DATAFRAME_MODULE_H_
 #define SRC_TRACE_PROCESSOR_PERFETTO_SQL_ENGINE_DATAFRAME_MODULE_H_
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "perfetto/base/compiler.h"
+#include "perfetto/base/logging.h"
 #include "src/trace_processor/containers/null_term_string_view.h"
-#include "src/trace_processor/core/dataframe/cursor.h"
+#include "src/trace_processor/core/common/value_fetcher.h"
 #include "src/trace_processor/core/dataframe/dataframe.h"
 #include "src/trace_processor/core/dataframe/specs.h"
+#include "src/trace_processor/perfetto_sql/pipeline/iterator.h"
 #include "src/trace_processor/sqlite/bindings/sqlite_module.h"
 #include "src/trace_processor/sqlite/bindings/sqlite_result.h"
 #include "src/trace_processor/sqlite/bindings/sqlite_type.h"
@@ -59,7 +65,12 @@ struct DataframeModule : sqlite::Module<DataframeModule> {
         : sqlite::ModuleStateManager<DataframeModule>(store) {}
     std::unique_ptr<State> temporary_create_state;
   };
-  struct SqliteValueFetcher : dataframe::ValueFetcher {
+  struct SqliteValueFetcher : core::ValueFetcher {
+    SqliteValueFetcher(sqlite3_value** args, int count)
+        : argv(args), argc(static_cast<uint32_t>(count)), values(args) {
+      PERFETTO_DCHECK(argc <= in_values.size());
+    }
+
     using Type = sqlite::Type;
     static const Type kInt64 = sqlite::Type::kInteger;
     static const Type kDouble = sqlite::Type::kFloat;
@@ -67,25 +78,32 @@ struct DataframeModule : sqlite::Module<DataframeModule> {
     static const Type kNull = sqlite::Type::kNull;
 
     int64_t GetInt64Value(uint32_t idx) const {
-      return sqlite::value::Int64(sqlite_value[idx]);
+      return sqlite::value::Int64(values[idx]);
     }
     double GetDoubleValue(uint32_t idx) const {
-      return sqlite::value::Double(sqlite_value[idx]);
+      return sqlite::value::Double(values[idx]);
     }
     const char* GetStringValue(uint32_t idx) const {
-      return sqlite::value::Text(sqlite_value[idx]);
+      return sqlite::value::Text(values[idx]);
     }
     Type GetValueType(uint32_t idx) const {
-      return sqlite::value::Type(sqlite_value[idx]);
+      return sqlite::value::Type(values[idx]);
     }
     bool IteratorInit(uint32_t idx) {
-      return sqlite3_vtab_in_first(argv[idx], &sqlite_value[idx]) == SQLITE_OK;
+      // Copied only when an IN list needs a slot for its current value.
+      if (values == argv) {
+        std::copy(argv, argv + argc, in_values.begin());
+        values = in_values.data();
+      }
+      return sqlite3_vtab_in_first(argv[idx], &in_values[idx]) == SQLITE_OK;
     }
     bool IteratorNext(uint32_t idx) {
-      return sqlite3_vtab_in_next(argv[idx], &sqlite_value[idx]) == SQLITE_OK;
+      return sqlite3_vtab_in_next(argv[idx], &in_values[idx]) == SQLITE_OK;
     }
-    std::array<sqlite3_value*, 16> sqlite_value;
     sqlite3_value** argv;
+    uint32_t argc;
+    sqlite3_value** values;
+    std::array<sqlite3_value*, 16> in_values;
   };
   struct SqliteResultCallback : dataframe::CellCallback {
     void OnCell(int64_t v) const { sqlite::result::Long(ctx, v); }
@@ -104,12 +122,29 @@ struct DataframeModule : sqlite::Module<DataframeModule> {
     int best_idx_num = 0;
     uint32_t id_col_idx = 0;
   };
-  using DfCursor = dataframe::Cursor<SqliteValueFetcher>;
+
+  struct ExecQuery {
+    static constexpr uint32_t kUnread = std::numeric_limits<uint32_t>::max();
+
+    ExecQuery(pipeline::RowIterator r,
+              std::vector<uint32_t> col_map,
+              uint32_t id_col)
+        : rows(std::move(r)),
+          params(rows.MakeBindings<SqliteValueFetcher>()),
+          col_to_output(std::move(col_map)),
+          id_output_col(id_col) {}
+
+    pipeline::RowIterator rows;
+    pipeline::ParamBindings<SqliteValueFetcher> params;
+    std::vector<uint32_t> col_to_output;
+    uint32_t id_output_col = 0;
+    bool literals_set = false;
+  };
+
   struct Cursor : sqlite::Module<DataframeModule>::Cursor {
-    const dataframe::Dataframe* dataframe;
-    DfCursor df_cursor;
     const char* last_idx_str = nullptr;
-    uint32_t id_col_idx = 0;
+    std::optional<ExecQuery> exec;
+    bool eof = true;
   };
 
   static int Create(sqlite3*,
