@@ -428,8 +428,26 @@ std::unique_ptr<PhysicalPlan> PlanLowering::Finish() {
     out_->columns_.push_back(
         {plan().names().text(column.name), outputs.back()});
   }
+  bool stable_views = out_->side_pipelines_.empty();
+  if (stable_views) {
+    for (const ex::Pipeline::Step& step : lowering.operators_) {
+      const auto* transform =
+          std::get_if<std::unique_ptr<ex::Transform>>(&step);
+      if (!transform) {
+        stable_views = false;
+        break;
+      }
+      ex::StepColumns cols;
+      (*transform)->DescribeColumns(&cols);
+      if (cols.keeps != ex::StepColumns::Keeps::kAll || cols.added != 0) {
+        stable_views = false;
+        break;
+      }
+    }
+  }
   out_->pipeline_ = lowering.Build(&outputs);
   out_->input_ = std::move(lowering.input_);
+  out_->stable_views_ = stable_views && !out_->pipeline_->HasInPlace();
   return std::move(out_);
 }
 

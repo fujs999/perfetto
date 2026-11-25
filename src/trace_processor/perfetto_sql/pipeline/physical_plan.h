@@ -38,6 +38,13 @@
 
 namespace perfetto::trace_processor::pipeline {
 
+class PhysicalPlan;
+
+namespace internal {
+struct ParamBindingLayout;
+ParamBindingLayout DescribeParams(const PhysicalPlan&);
+}  // namespace internal
+
 // -----------------------------------------------------------------------------
 // Execution plan
 // -----------------------------------------------------------------------------
@@ -79,9 +86,17 @@ class PhysicalPlan {
   // plan with bound params is run with RunParams instead.
   const std::vector<core::exec::ParamValue>& params() const { return params_; }
 
+  // The StringPool used to intern/read string columns of this plan.
+  const StringPool* pool() const { return pool_; }
+
+  // True when every batch emitted by source() has identical ColumnView shapes.
+  bool stable_views() const { return stable_views_; }
+
  private:
   friend class Lowering;
   friend class PlanLowering;
+  friend internal::ParamBindingLayout internal::DescribeParams(
+      const PhysicalPlan&);
   template <typename Fetcher>
   friend class RunParams;
 
@@ -103,6 +118,7 @@ class PhysicalPlan {
   // By param.
   std::vector<ParamSource> param_sources_;
   const StringPool* pool_ = nullptr;
+  bool stable_views_ = false;
 };
 
 // A cursor's params for its runs of a plan. Constant params are cast once,

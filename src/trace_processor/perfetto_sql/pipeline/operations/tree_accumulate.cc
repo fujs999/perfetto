@@ -46,14 +46,16 @@ base::Status TreeAccumulate::BuildPlan(Compiler* c, uint32_t stage) {
   c->SetOperation("TREE ACCUMULATE");
   const auto* n = Node<SyntaqlitePerfettoTreeAccumulate>(c->parser(), stage);
 
-  TreeAccumulate acc;
-  acc.direction_ = n->direction == SYNTAQLITE_PERFETTO_TREE_DIRECTION_DOWN
-                       ? TreeDirection::kDown
-                       : TreeDirection::kUp;
-  ASSIGN_OR_RETURN(acc.node_column_, c->Resolve(c->Name("id"), stage));
-  ASSIGN_OR_RETURN(acc.parent_column_, c->Resolve(c->Name("parent_id"), stage));
+  TreeDirection direction =
+      n->direction == SYNTAQLITE_PERFETTO_TREE_DIRECTION_DOWN
+          ? TreeDirection::kDown
+          : TreeDirection::kUp;
+  ASSIGN_OR_RETURN(ColumnId node_column, c->Resolve(c->Name("id"), stage));
+  ASSIGN_OR_RETURN(ColumnId parent_column,
+                   c->Resolve(c->Name("parent_id"), stage));
 
-  std::vector<std::pair<NamedColumn, uint32_t>> output;
+  std::vector<Builder::AggregateItem> agg_items;
+  std::vector<std::pair<NameId, uint32_t>> meta;
   const auto* list =
       Node<SyntaqlitePerfettoAggregateList>(c->parser(), n->aggregates);
   uint32_t count = syntaqlite_list_count(list);
@@ -62,16 +64,19 @@ base::Status TreeAccumulate::BuildPlan(Compiler* c, uint32_t stage) {
     const auto* agg = Node<SyntaqlitePerfettoAggregate>(c->parser(), agg_id);
     ASSIGN_OR_RETURN(Aggregate aggregate, c->ResolveAggregate(agg->expr));
     NameId name = c->Name(agg->name);
-    aggregate.output = c->AddColumn(name, core::Int64{});
-    acc.aggregates_.push_back(aggregate);
-    output.push_back({NamedColumn{name, aggregate.output}, agg_id});
+    agg_items.push_back(
+        {c->Text(name), aggregate.function, Builder::Column{aggregate.column}});
+    meta.push_back({name, agg_id});
   }
+  auto built = c->builder().TreeAccumulate(
+      c->root(), direction, Builder::Column{node_column},
+      Builder::Column{parent_column}, agg_items);
+  c->SetRoot(built.relation);
   // All expressions see the input scope. Add this stage's columns only after
   // resolving every aggregate; duplicate names are ambiguous on lookup.
-  for (auto& [column, node] : output) {
-    c->Append(std::move(column), node);
+  for (size_t i = 0; i < meta.size(); ++i) {
+    c->Append(NamedColumn{meta[i].first, built.columns[i].id}, meta[i].second);
   }
-  c->AddNode(std::move(acc), {c->plan().root()});
   return base::OkStatus();
 }
 

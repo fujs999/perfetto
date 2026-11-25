@@ -45,7 +45,7 @@ base::Status AggregateStage::BuildPlan(Compiler* c, uint32_t stage) {
   c->SetOperation("AGGREGATE");
   const auto* n = Node<SyntaqlitePerfettoPipeAggregate>(c->parser(), stage);
 
-  AggregateStage aggregate;
+  std::vector<Builder::Column> group_keys;
   std::vector<std::pair<NamedColumn, uint32_t>> keys;
   if (syntaqlite_node_is_present(n->group_by)) {
     const auto* list =
@@ -64,15 +64,17 @@ base::Status AggregateStage::BuildPlan(Compiler* c, uint32_t stage) {
         name = c->Name(item->alias);
       }
       // Groups once by each column, but outputs one column per item listed.
-      if (std::find(aggregate.keys_.begin(), aggregate.keys_.end(), key) ==
-          aggregate.keys_.end()) {
-        aggregate.keys_.push_back(key);
+      Builder::Column key_col{key};
+      if (std::find(group_keys.begin(), group_keys.end(), key_col) ==
+          group_keys.end()) {
+        group_keys.push_back(key_col);
       }
       keys.push_back({NamedColumn{name, key}, item_id});
     }
   }
 
-  std::vector<std::pair<NamedColumn, uint32_t>> aggregates;
+  std::vector<Builder::AggregateItem> agg_items;
+  std::vector<std::pair<NameId, uint32_t>> agg_meta;
   const auto* list =
       Node<SyntaqlitePerfettoAggregateList>(c->parser(), n->aggregates);
   for (uint32_t i = 0; i < syntaqlite_list_count(list); ++i) {
@@ -80,10 +82,13 @@ base::Status AggregateStage::BuildPlan(Compiler* c, uint32_t stage) {
     const auto* agg = Node<SyntaqlitePerfettoAggregate>(c->parser(), agg_id);
     ASSIGN_OR_RETURN(Aggregate resolved, c->ResolveAggregate(agg->expr));
     NameId name = c->Name(agg->name);
-    resolved.output = c->AddColumn(name, core::Int64{});
-    aggregate.aggregates_.push_back(resolved);
-    aggregates.push_back({NamedColumn{name, resolved.output}, agg_id});
+    agg_items.push_back(
+        {c->Text(name), resolved.function, Builder::Column{resolved.column}});
+    agg_meta.push_back({name, agg_id});
   }
+
+  auto built = c->builder().Aggregate(c->root(), group_keys, agg_items);
+  c->SetRoot(built.relation);
 
   // Only the keys and aggregates are visible after this stage.
   c->ReplaceRow({});
@@ -91,10 +96,10 @@ base::Status AggregateStage::BuildPlan(Compiler* c, uint32_t stage) {
   for (auto& [column, node] : keys) {
     c->Append(std::move(column), node);
   }
-  for (auto& [column, node] : aggregates) {
-    c->Append(std::move(column), node);
+  for (size_t i = 0; i < agg_meta.size(); ++i) {
+    c->Append(NamedColumn{agg_meta[i].first, built.columns[i].id},
+              agg_meta[i].second);
   }
-  c->AddNode(std::move(aggregate), {c->plan().root()});
   return base::OkStatus();
 }
 

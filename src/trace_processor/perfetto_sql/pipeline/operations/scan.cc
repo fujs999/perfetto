@@ -162,6 +162,7 @@ const OperationRegistration Scan::kRegistration{
 base::Status Scan::BuildPlan(Compiler* c, uint32_t from) {
   const auto* n = Node<SyntaqlitePerfettoPipeSource>(c->parser(), from);
   ASSIGN_OR_RETURN(SourceRelation relation, Scan::BuildRelation(c, from));
+  c->SetRoot(relation.relation);
   for (NamedColumn& column : relation.columns) {
     c->Append(std::move(column), from);
   }
@@ -175,42 +176,68 @@ base::StatusOr<SourceRelation> Scan::BuildRelation(Compiler* c,
                                                    uint32_t source) {
   const auto* n = Node<SyntaqlitePerfettoPipeSource>(c->parser(), source);
   if (IsSubpipeline(c, *n)) {
-    SourceRelation relation;
-    ASSIGN_OR_RETURN(relation.columns, c->CompileSubpipeline(n->select));
-    RETURN_IF_ERROR(Scan::CheckSourceNames(c, relation.columns, source));
-    relation.node = c->plan().root();
-    return relation;
+    ASSIGN_OR_RETURN(Compiler::Subpipeline sub,
+                     c->CompileSubpipeline(n->select));
+    RETURN_IF_ERROR(Scan::CheckSourceNames(c, sub.columns, source));
+    return SourceRelation{sub.relation, std::move(sub.columns)};
   }
-  Scan scan;
+  SourceRelation out;
+  auto build_table = [&](const dataframe::Dataframe& dataframe,
+                         std::string table_name,
+                         const std::vector<Builder::TableColumn>& cols) {
+    auto scanned =
+        c->builder().ScanTable(dataframe, std::move(table_name), cols);
+    out.relation = scanned.relation;
+    out.columns.reserve(cols.size());
+    for (size_t i = 0; i < cols.size(); ++i) {
+      out.columns.push_back({c->Name(cols[i].name), scanned.columns[i].id});
+    }
+  };
   if (const dataframe::Dataframe* dataframe =
           Scan::FindDirectDataframe(c, *n)) {
     // Hidden from SELECT * in SQLite, so hidden here too.
-    std::vector<DataframeColumn> columns;
+    std::vector<Builder::TableColumn> columns;
     const std::vector<std::string>& names = dataframe->column_names();
     for (uint32_t i = 0; i < names.size(); ++i) {
       if (!dataframe::IsHiddenColumn(names[i])) {
-        columns.push_back({c->Name(names[i]), i});
+        columns.push_back({names[i], i});
       }
     }
-    scan = Scan::BuildDataframeScan(
-        c, *dataframe, SpanText(c->parser(), n->table_name), columns);
+    build_table(*dataframe, SpanText(c->parser(), n->table_name), columns);
   } else {
     ASSIGN_OR_RETURN(analysis::RelationLineage lineage,
                      Scan::AnalyzeSource(c, source));
-    std::vector<DataframeColumn> columns;
+    std::vector<Builder::TableColumn> columns;
     if (const dataframe::Dataframe* renamed =
             Scan::FindRenamedDataframe(c, lineage, &columns)) {
-      scan = Scan::BuildDataframeScan(
-          c, *renamed, std::string(*lineage.row_origin()), columns);
+      build_table(*renamed, std::string(*lineage.row_origin()), columns);
     } else {
-      scan = Scan::BuildSqlScan(c, source, lineage);
+      std::vector<Builder::SqlColumn> sql_cols;
+      sql_cols.reserve(lineage.columns().size());
+      for (const analysis::ColumnLineage& col : lineage.columns()) {
+        PlanType type = PlanType::Unknown();
+        if (std::optional<analysis::ColumnType> traced = col.type()) {
+          StorageType storage = sql_schema::ToStorageType(*traced);
+          // An Id only means something in the table it indexes: read through
+          // SQL, it is a plain number.
+          if (storage.Is<core::Id>()) {
+            storage = core::Uint32{};
+          }
+          type = storage;
+        }
+        sql_cols.push_back({std::string(col.output_name), type});
+      }
+      auto scanned = c->builder().ScanSql(c->SourceForNode(source), sql_cols);
+      out.relation = scanned.relation;
+      out.columns.reserve(sql_cols.size());
+      for (size_t i = 0; i < sql_cols.size(); ++i) {
+        out.columns.push_back(
+            {c->Name(sql_cols[i].name), scanned.columns[i].id});
+      }
     }
   }
-  RETURN_IF_ERROR(Scan::CheckSourceNames(c, scan.columns_, source));
-  SourceRelation relation;
-  relation.columns = scan.columns_;
-  relation.node = c->AddNode(std::move(scan));
-  return relation;
+  RETURN_IF_ERROR(Scan::CheckSourceNames(c, out.columns, source));
+  return out;
 }
 
 const dataframe::Dataframe* Scan::FindDirectDataframe(
@@ -277,12 +304,18 @@ Bindings::Dataframe Scan::BindingFor(const dataframe::Dataframe& dataframe,
   PERFETTO_NO_VECTORIZE_LOOP
   for (const ScanDataframeColumn& column : data.read) {
     bound.columns.push_back(dataframe.shared_column(column.index));
+    bound.column_indices.push_back(column.index);
   }
   bound.row_count = dataframe.row_count();
   for (const dataframe::Index& index : dataframe.indexes()) {
     bound.indexes.push_back(index.Copy());
   }
   return bound;
+}
+
+PlanType Scan::ColumnTypeFor(const dataframe::Dataframe& dataframe,
+                             uint32_t index) {
+  return ColumnType(dataframe, index);
 }
 
 PlanNodeId Scan::AddToPlan(LogicalPlan* plan,
@@ -308,23 +341,6 @@ void Scan::Bind(BoundPlan* bound,
   const auto& scan = bound->plan.nodes()[node].Cast<Scan>();
   bound->bindings.dataframes[node] =
       BindingFor(dataframe, std::get<Scan::Dataframe>(scan.source_));
-}
-
-Scan Scan::BuildDataframeScan(Compiler* c,
-                              const dataframe::Dataframe& dataframe,
-                              std::string name,
-                              const std::vector<DataframeColumn>& columns) {
-  Scan scan;
-  Scan::Dataframe source;
-  source.name = std::move(name);
-  for (const DataframeColumn& column : columns) {
-    Scan::AddScanColumn(c, &scan, column.name,
-                        ColumnType(dataframe, column.index));
-    source.read.push_back(
-        {column.index, c->Name(dataframe.column_names()[column.index])});
-  }
-  scan.source_ = std::move(source);
-  return scan;
 }
 
 base::StatusOr<analysis::RelationLineage> Scan::AnalyzeSource(Compiler* c,
@@ -355,7 +371,7 @@ base::StatusOr<analysis::RelationLineage> Scan::AnalyzeSource(Compiler* c,
 const dataframe::Dataframe* Scan::FindRenamedDataframe(
     Compiler* c,
     const analysis::RelationLineage& lineage,
-    std::vector<DataframeColumn>* columns) {
+    std::vector<Builder::TableColumn>* columns) {
   std::optional<std::string_view> origin = lineage.row_origin();
   if (!origin) {
     return nullptr;
@@ -374,35 +390,9 @@ const dataframe::Dataframe* Scan::FindRenamedDataframe(
     if (!i) {
       return nullptr;
     }
-    columns->push_back({c->Name(column.output_name), *i});
+    columns->push_back({std::string(column.output_name), *i});
   }
   return dataframe;
-}
-
-Scan Scan::BuildSqlScan(Compiler* c,
-                        uint32_t from,
-                        const analysis::RelationLineage& lineage) {
-  Scan scan;
-  // The relation as written, which the SQL building its dataframe reads.
-  scan.source_ = c->SourceForNode(from);
-  for (const analysis::ColumnLineage& column : lineage.columns()) {
-    PlanType type = PlanType::Unknown();
-    if (std::optional<analysis::ColumnType> traced = column.type()) {
-      StorageType storage = sql_schema::ToStorageType(*traced);
-      // An Id only means something in the table it indexes: read through
-      // SQL, it is a plain number.
-      if (storage.Is<core::Id>()) {
-        storage = core::Uint32{};
-      }
-      type = storage;
-    }
-    Scan::AddScanColumn(c, &scan, c->Name(column.output_name), type);
-  }
-  return scan;
-}
-
-void Scan::AddScanColumn(Compiler* c, Scan* scan, NameId name, PlanType type) {
-  scan->columns_.push_back({name, c->AddColumn(name, type)});
 }
 
 std::optional<uint32_t> Scan::Prune(std::vector<bool>* needed) {
@@ -440,6 +430,18 @@ std::optional<uint32_t> Scan::Prune(std::vector<bool>* needed) {
       // The SQL building a dataframe of the relation reads only the columns
       // the scan keeps.
       return std::nullopt;
+    case base::variant_index<Scan::Source, Scan::DataframeArg>(): {
+      auto& arg = base::unchecked_get<Scan::DataframeArg>(scan.source_);
+      if (!arg.read.empty()) {
+        std::vector<uint32_t> kept_read;
+        kept_read.reserve(keep.size());
+        for (uint32_t i : keep) {
+          kept_read.push_back(arg.read[i]);
+        }
+        arg.read = std::move(kept_read);
+      }
+      return std::nullopt;
+    }
     default:
       PERFETTO_FATAL("Unknown scan source");
   }
@@ -592,12 +594,12 @@ std::optional<Scan::SearchPlan> Scan::PlanSearch(
   auto sorted = static_cast<uint32_t>(plan.answered.size());
 
   // An index then finds equalities on its leading columns, in index order
-  // rather than the dataframe's. Only a scan of a table has indexes.
-  if (const auto* table = std::get_if<Scan::Dataframe>(&source_)) {
+  // rather than the dataframe's.
+  if (!data.indexes.empty()) {
     std::vector<dataframe::FilterSpec> specs;
     for (uint32_t i = 0; i < conditions.size(); ++i) {
       uint32_t position = Position(conditions[i].column);
-      specs.push_back({table->read[position].index, i, conditions[i].op, {}});
+      specs.push_back({data.column_indices[position], i, conditions[i].op, {}});
       bool id = data.columns[position]->storage.type().Is<core::Id>();
       unsearchable[i] |= !conditions[i].op.Is<core::Eq>() || id;
     }
@@ -629,14 +631,19 @@ std::unique_ptr<PlanOperation> Scan::Clone() const {
 
 base::Status Scan::ResolveDataframes(const LogicalPlan&,
                                      PlanNodeId self,
-                                     const Catalog& catalog,
+                                     const Catalog* catalog,
                                      const PlanKey* key,
                                      Bindings* bindings) const {
   auto* data = std::get_if<Scan::Dataframe>(&source_);
   if (!data) {
     return base::OkStatus();
   }
-  const dataframe::Dataframe* dataframe = catalog.FindDataframe(data->name);
+  if (!catalog) {
+    return base::ErrStatus(
+        "Pipeline: cannot resolve table '%s' without a catalog",
+        data->name.c_str());
+  }
+  const dataframe::Dataframe* dataframe = catalog->FindDataframe(data->name);
   if (!dataframe) {
     return base::ErrStatus("Pipeline: table '%s' no longer exists",
                            data->name.c_str());
@@ -667,7 +674,7 @@ base::Status Scan::ResolveDataframes(const LogicalPlan&,
 base::Status Scan::BindDataframeArgs(
     const LogicalPlan& plan,
     PlanNodeId self,
-    const std::vector<const dataframe::Dataframe*>& args,
+    base::Span<const dataframe::Dataframe* const> args,
     StringPool* pool,
     Bindings* bindings) const {
   const auto& scan = *this;
@@ -681,6 +688,7 @@ base::Status Scan::BindDataframeArgs(
   // A relation with no rows is passed as null: read it as empty columns.
   std::optional<dataframe::Dataframe> empty;
   const dataframe::Dataframe* dataframe = args[arg->index];
+  bool by_index = dataframe != nullptr && !arg->read.empty();
   if (!dataframe) {
     std::vector<std::string> names;
     for (const NamedColumn& column : scan.columns_) {
@@ -693,21 +701,44 @@ base::Status Scan::BindDataframeArgs(
                    .Build());
     dataframe = &*empty;
   }
+  if (by_index && arg->read.size() != scan.columns_.size()) {
+    return base::ErrStatus(
+        "Pipeline: invalid column mapping for dataframe argument %u",
+        arg->index);
+  }
   Bindings::Dataframe data;
-  for (const NamedColumn& column : scan.columns_) {
-    const std::string& name = plan.names().text(column.name);
-    std::optional<uint32_t> i = FindScanColumn(*dataframe, name);
-    if (!i) {
-      return base::ErrStatus(
-          "Pipeline: dataframe argument %u has no column '%s'", arg->index,
-          name.c_str());
+  data.columns.reserve(scan.columns_.size());
+  data.column_indices.reserve(scan.columns_.size());
+  for (uint32_t pos = 0; pos < scan.columns_.size(); ++pos) {
+    const NamedColumn& column = scan.columns_[pos];
+    uint32_t df_col = 0;
+    if (by_index) {
+      df_col = arg->read[pos];
+      if (df_col >= dataframe->column_count()) {
+        return base::ErrStatus(
+            "Pipeline: dataframe argument %u column index %u out of range",
+            arg->index, df_col);
+      }
+    } else {
+      const std::string& name = plan.names().text(column.name);
+      std::optional<uint32_t> i = FindScanColumn(*dataframe, name);
+      if (!i) {
+        return base::ErrStatus(
+            "Pipeline: dataframe argument %u has no column '%s'", arg->index,
+            name.c_str());
+      }
+      df_col = *i;
     }
-    // The dataframe was built after the plan was written, so it decides
-    // what each column holds.
-    bindings->types[column.id] = ColumnType(*dataframe, *i);
-    data.columns.push_back(dataframe->shared_column(*i));
+    // The dataframe may have been built or mutated after the plan was written,
+    // so it decides what each column holds.
+    bindings->types[column.id] = ColumnType(*dataframe, df_col);
+    data.columns.push_back(dataframe->shared_column(df_col));
+    data.column_indices.push_back(df_col);
   }
   data.row_count = dataframe->row_count();
+  for (const dataframe::Index& index : dataframe->indexes()) {
+    data.indexes.push_back(index.Copy());
+  }
   bindings->dataframes[self] = std::move(data);
 
   return base::OkStatus();
@@ -730,7 +761,7 @@ void Scan::MoveSqlSourcesToDataframeArgs(const NameTable& table,
   args.push_back("SELECT " + std::string(kDataframeAggFunction) + "(" +
                  QuoteString(base::Join(names, ",")) + ", " +
                  base::Join(references, ", ") + ") FROM " + from);
-  scan.source_ = Scan::DataframeArg{static_cast<uint32_t>(args.size() - 1)};
+  scan.source_ = Scan::DataframeArg{static_cast<uint32_t>(args.size() - 1), {}};
 }
 
 void Scan::Serialize(PlanCodec& c) {
@@ -749,20 +780,26 @@ void Scan::Serialize(PlanCodec& c) {
   c.Vec(&columns_);
   auto* data = std::get_if<Dataframe>(&source_);
   if (!data) {
-    c.Pod(&std::get<DataframeArg>(source_).index);
+    auto& arg = std::get<DataframeArg>(source_);
+    c.Pod(&arg.index);
+    c.Vec(&arg.read);
     return;
   }
   c.Str(&data->name);
   c.Vec(&data->read);
   if (!c.reading()) {
-    TableStamp stamp(data->name);
-    PERFETTO_NO_VECTORIZE_LOOP
-    for (uint32_t i = 0; i < columns_.size(); ++i) {
-      stamp.AddColumn(data->read[i].index,
-                      c.plan().names().text(data->read[i].name),
-                      c.plan().columns()[columns_[i].id].type);
+    if (c.has_key()) {
+      TableStamp stamp(data->name);
+      PERFETTO_NO_VECTORIZE_LOOP
+      for (uint32_t i = 0; i < columns_.size(); ++i) {
+        stamp.AddColumn(data->read[i].index,
+                        c.plan().names().text(data->read[i].name),
+                        c.plan().columns()[columns_[i].id].type);
+      }
+      data->stamp = stamp.Stamp(c.key());
+    } else {
+      data->stamp = 0;
     }
-    data->stamp = stamp.Stamp(c.key());
   }
   c.Pod(&data->stamp);
 }

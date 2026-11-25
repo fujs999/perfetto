@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "perfetto/base/status.h"
+#include "perfetto/ext/base/span.h"
 #include "perfetto/ext/base/status_or.h"
 #include "src/trace_processor/containers/string_pool.h"
 #include "src/trace_processor/core/common/storage_types.h"
@@ -37,16 +38,33 @@
 
 namespace perfetto::trace_processor::pipeline {
 
+// A plan whose SQL sources have been moved out into dataframe arguments: the
+// plan reads its i-th SQL source as dataframe argument i, and `args[i]` is the
+// SQL building it.
+struct PlanWithDataframeArgs {
+  LogicalPlan plan;
+  std::vector<std::string> args;
+};
+PlanWithDataframeArgs MoveSqlSourcesToDataframeArgs(LogicalPlan plan);
+
 // -----------------------------------------------------------------------------
-// Plan serialization API
+// Internal plan serialization and binding API
 // -----------------------------------------------------------------------------
 
-// The most columns a pipeline can output.
-inline constexpr uint32_t kMaxPipelineColumns = 256;
+// Writes a plan as unstamped bytes for trusted, process-internal transport.
+std::string SerializePlanUnstamped(LogicalPlan plan);
+
+// Rebuilds a plan written by SerializePlanUnstamped.
+LogicalPlan DeserializePlanUnstamped(std::string_view bytes);
 
 // Writes an optimized plan as bytes, stamped with `key`, so that SQL can carry
 // it and run it later without compiling the pipeline again.
-std::string SerializePlan(LogicalPlan, const PlanKey& key);
+std::string SerializePlan(LogicalPlan plan, const PlanKey& key);
+
+// Rebuilds a plan written by SerializePlan, verifying the stamp of `key`
+// without resolving its catalog dataframes yet.
+base::StatusOr<LogicalPlan> DeserializePlanBytes(std::string_view bytes,
+                                                 const PlanKey& key);
 
 // Rebuilds a plan written by SerializePlan, binding the dataframes it names
 // to those in `catalog` now. Anyone can write bytes into SQL, so bytes without
@@ -67,7 +85,17 @@ base::StatusOr<BoundPlan> ResolveCompiledPlan(LogicalPlan, const Catalog&);
 // the plan reads from it.
 base::Status BindDataframeArgs(
     BoundPlan* bound,
-    const std::vector<const dataframe::Dataframe*>& args,
+    base::Span<const dataframe::Dataframe* const> args,
+    StringPool* pool);
+
+// Unified internal binding entry point: resolves any catalog-named scans
+// against `catalog` (checking table stamps against `key` when non-null) and
+// attaches any positional dataframe arguments from `args`.
+base::StatusOr<BoundPlan> BindPlan(
+    LogicalPlan plan,
+    const Catalog* catalog,
+    const PlanKey* key,
+    base::Span<const dataframe::Dataframe* const> args,
     StringPool* pool);
 
 // -----------------------------------------------------------------------------
@@ -89,6 +117,7 @@ class PlanCodec {
       : plan_(plan), key_(key), in_(in) {}
 
   bool reading() const { return !out_; }
+  bool has_key() const { return key_ != nullptr; }
   LogicalPlan& plan() { return *plan_; }
   const PlanKey& key() const { return *key_; }
 

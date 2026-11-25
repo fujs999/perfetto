@@ -47,6 +47,7 @@ class Compute : public PlanOperation {
   explicit Compute(std::vector<Item> items) : items_(std::move(items)) {}
 
  private:
+  friend class Builder;
   friend class LogicalPlanFormatter;
 
   std::unique_ptr<PlanOperation> Clone() const override;

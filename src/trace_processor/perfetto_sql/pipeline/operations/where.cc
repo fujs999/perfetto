@@ -203,7 +203,7 @@ class Parser {
       literals_->push_back(std::move(literal));
     }
     if (std::optional<core::StorageType> type =
-            c_->plan().columns()[column].type.storage()) {
+            c_->ColumnType(column).storage()) {
       std::optional<std::string> mismatch =
           LiteralMismatch(predicate, *literals_, *type);
       if (mismatch) {
@@ -301,10 +301,23 @@ const OperationRegistration Where::kRegistration{
 base::Status Where::BuildPlan(Compiler* c, uint32_t stage) {
   c->SetOperation("WHERE");
   const auto* n = Node<SyntaqlitePerfettoPipeWhere>(c->parser(), stage);
-  Where where;
-  Parser parser(c, &where.predicates_, &where.literals_);
+  std::vector<WherePredicate> predicates;
+  std::vector<Literal> literals;
+  Parser parser(c, &predicates, &literals);
   RETURN_IF_ERROR(parser.Condition(n->condition));
-  c->AddNode(std::move(where), {c->plan().root()});
+  std::vector<Builder::WhereCondition> conditions;
+  conditions.reserve(predicates.size());
+  for (const WherePredicate& p : predicates) {
+    Builder::WhereCondition cond;
+    cond.column = Builder::Column{p.column};
+    cond.op = p.op;
+    cond.values.reserve(p.literal_count);
+    for (uint32_t i = 0; i < p.literal_count; ++i) {
+      cond.values.push_back(std::move(literals[p.first_literal + i]));
+    }
+    conditions.push_back(std::move(cond));
+  }
+  c->SetRoot(c->builder().Where(c->root(), std::move(conditions)));
   return base::OkStatus();
 }
 

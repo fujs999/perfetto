@@ -29,9 +29,9 @@
 #include "perfetto/ext/base/status_or.h"
 #include "perfetto/ext/base/string_utils.h"
 #include "src/perfetto_sql/syntaqlite/syntaqlite_perfetto.h"
+#include "src/trace_processor/perfetto_sql/pipeline/builder.h"
 #include "src/trace_processor/perfetto_sql/pipeline/compiler.h"
 #include "src/trace_processor/perfetto_sql/pipeline/expression.h"
-#include "src/trace_processor/perfetto_sql/pipeline/operations/compute.h"
 
 namespace perfetto::trace_processor::pipeline::projection {
 namespace {
@@ -40,13 +40,18 @@ namespace {
 // An item which is just a column runs nothing; any other expression is added
 // to a Compute.
 
+struct PendingComputes {
+  std::vector<size_t> targets;
+  std::vector<Builder::ComputeItem> items;
+};
+
 // The columns a SELECT or EXTEND list produces, resolved against the row
-// before the stage. Computed ones are added to `computed`.
+// before the stage. Computed ones are queued in `pending`.
 base::StatusOr<std::vector<Compiler::RowColumn>> ResolveItems(
     Compiler*,
     uint32_t list_id,
     bool allow_unqualified_star,
-    std::vector<Compute::Item>* computed);
+    PendingComputes* pending);
 base::StatusOr<std::vector<Compiler::RowColumn>>
 ExpandStar(Compiler*, uint32_t star_id, bool allow_unqualified_star);
 
@@ -55,41 +60,51 @@ bool IsColumn(Compiler* c, uint32_t expr) {
          SYNTAQLITE_NODE_COLUMN_REF;
 }
 
-// The column an item's expression names, or else a new column it computes,
-// named `name`, added to `computed`.
-base::StatusOr<ColumnId> ResolveValue(Compiler* c,
-                                      uint32_t expr,
-                                      NameId name,
-                                      std::vector<Compute::Item>* computed) {
+// Resolves `expr`: returns an existing column ID, or queues a Compute item
+// targeting slot `target_index` and returns std::nullopt.
+base::StatusOr<std::optional<ColumnId>> ResolveValue(Compiler* c,
+                                                     uint32_t expr,
+                                                     NameId name,
+                                                     size_t target_index,
+                                                     PendingComputes* pending) {
   if (IsColumn(c, expr)) {
-    return c->ResolveColumnExpr(expr);
+    ASSIGN_OR_RETURN(ColumnId id, c->ResolveColumnExpr(expr));
+    return std::optional<ColumnId>(id);
   }
   Expr e;
   RETURN_IF_ERROR(CompileExpr(c, expr, &e));
-  base::StatusOr<PlanType> type = CheckExprType(*c, e);
+  base::StatusOr<PlanType> type = c->builder().CheckExprType(e);
   if (!type.ok()) {
     return c->Expected(expr, type.status().message());
   }
-  ColumnId id = c->AddColumn(name, *type);
-  computed->push_back({id, std::move(e)});
-  return id;
+  pending->targets.push_back(target_index);
+  pending->items.push_back({c->Text(name), *type, std::move(e)});
+  return std::optional<ColumnId>(std::nullopt);
 }
 
-// Adds the Compute for a stage's computed columns, if it has any.
-void AddCompute(Compiler* c, std::vector<Compute::Item> computed) {
-  if (!computed.empty()) {
-    c->AddNode(Compute(std::move(computed)), {c->plan().root()});
+// Emits a Compute node for `pending` if non-empty, returning its output column
+// handles.
+std::vector<Builder::Column> EmitCompute(Compiler* c,
+                                         PendingComputes* pending) {
+  if (pending->items.empty()) {
+    return {};
   }
+  auto built = c->builder().Compute(c->root(), std::move(pending->items));
+  c->SetRoot(built.relation);
+  return std::move(built.columns);
 }
 
 // Replaces the row. What it leaves is a new table: no alias reaches into it.
 base::Status BuildSelectPlan(Compiler* c, uint32_t stage) {
   c->SetOperation("SELECT");
   const auto* n = Node<SyntaqlitePerfettoPipeSelect>(c->parser(), stage);
-  std::vector<Compute::Item> computed;
+  PendingComputes pending;
   ASSIGN_OR_RETURN(std::vector<Compiler::RowColumn> row,
-                   ResolveItems(c, n->columns, true, &computed));
-  AddCompute(c, std::move(computed));
+                   ResolveItems(c, n->columns, true, &pending));
+  std::vector<Builder::Column> computed = EmitCompute(c, &pending);
+  for (size_t i = 0; i < computed.size(); ++i) {
+    row[pending.targets[i]].column.id = computed[i].id;
+  }
   c->ReplaceRow(std::move(row));
   c->ClearAliases();
   return base::OkStatus();
@@ -100,10 +115,13 @@ base::Status BuildSelectPlan(Compiler* c, uint32_t stage) {
 base::Status BuildExtendPlan(Compiler* c, uint32_t stage) {
   c->SetOperation("EXTEND");
   const auto* n = Node<SyntaqlitePerfettoPipeExtend>(c->parser(), stage);
-  std::vector<Compute::Item> computed;
+  PendingComputes pending;
   ASSIGN_OR_RETURN(std::vector<Compiler::RowColumn> columns,
-                   ResolveItems(c, n->columns, false, &computed));
-  AddCompute(c, std::move(computed));
+                   ResolveItems(c, n->columns, false, &pending));
+  std::vector<Builder::Column> computed = EmitCompute(c, &pending);
+  for (size_t i = 0; i < computed.size(); ++i) {
+    columns[pending.targets[i]].column.id = computed[i].id;
+  }
   c->ExtendRow(std::move(columns));
   return base::OkStatus();
 }
@@ -179,7 +197,7 @@ base::Status BuildSetPlan(Compiler* c, uint32_t stage) {
     uint32_t node;
   };
   std::vector<Assignment> assignments;
-  std::vector<Compute::Item> computed;
+  PendingComputes pending;
   for (uint32_t i = 0; i < syntaqlite_list_count(list); ++i) {
     uint32_t item_id = syntaqlite_list_child_id(list, i);
     const auto* item =
@@ -187,11 +205,15 @@ base::Status BuildSetPlan(Compiler* c, uint32_t stage) {
     NameId name = c->Name(item->name);
     RETURN_IF_ERROR(c->CheckListedOnce(seen, name, item_id));
     ASSIGN_OR_RETURN(size_t at, c->FindInRow(name, item_id));
-    ASSIGN_OR_RETURN(ColumnId id,
-                     ResolveValue(c, item->value, name, &computed));
-    assignments.push_back({at, id, item_id});
+    ASSIGN_OR_RETURN(
+        std::optional<ColumnId> id,
+        ResolveValue(c, item->value, name, assignments.size(), &pending));
+    assignments.push_back({at, id.value_or(0), item_id});
   }
-  AddCompute(c, std::move(computed));
+  std::vector<Builder::Column> computed = EmitCompute(c, &pending);
+  for (size_t i = 0; i < computed.size(); ++i) {
+    assignments[pending.targets[i]].value = computed[i].id;
+  }
   for (const Assignment& assignment : assignments) {
     c->SetColumnValue(assignment.at, assignment.value, assignment.node);
   }
@@ -219,7 +241,7 @@ base::StatusOr<std::vector<Compiler::RowColumn>> ResolveItems(
     Compiler* c,
     uint32_t list_id,
     bool allow_unqualified_star,
-    std::vector<Compute::Item>* computed) {
+    PendingComputes* pending) {
   const auto* list =
       Node<SyntaqlitePerfettoPipeSelectItemList>(c->parser(), list_id);
   std::vector<Compiler::RowColumn> columns;
@@ -244,8 +266,10 @@ base::StatusOr<std::vector<Compiler::RowColumn>> ResolveItems(
       return c->Expected(item->expr,
                          "a name for the computed column, as in `x + 1 AS y`");
     }
-    ASSIGN_OR_RETURN(ColumnId id, ResolveValue(c, item->expr, name, computed));
-    columns.push_back({{name, id}, c->operation(), item_id});
+    ASSIGN_OR_RETURN(
+        std::optional<ColumnId> id,
+        ResolveValue(c, item->expr, name, columns.size(), pending));
+    columns.push_back({{name, id.value_or(0)}, c->operation(), item_id});
   }
   return columns;
 }

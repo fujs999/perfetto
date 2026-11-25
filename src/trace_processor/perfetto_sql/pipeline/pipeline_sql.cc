@@ -26,6 +26,7 @@
 #include "perfetto/ext/base/string_utils.h"
 #include "src/trace_processor/perfetto_sql/pipeline/logical_plan.h"
 #include "src/trace_processor/perfetto_sql/pipeline/plan_serialization.h"
+#include "src/trace_processor/perfetto_sql/pipeline/prepared_statement.h"
 
 namespace perfetto::trace_processor::pipeline {
 
@@ -38,8 +39,9 @@ PlanWithDataframeArgs MoveSqlSourcesToDataframeArgs(LogicalPlan plan) {
   return out;
 }
 
-base::StatusOr<std::string> SelectPipelineSql(const LogicalPlan& plan,
-                                              const PlanKey& key) {
+base::StatusOr<std::string> PreparedStatement::ToSqliteSql(
+    const PlanKey& key) const {
+  const LogicalPlan& plan = *plan_;
   if (plan.output().size() > kMaxPipelineColumns) {
     return base::ErrStatus("A pipeline can output at most %u columns, not %zu",
                            kMaxPipelineColumns, plan.output().size());
