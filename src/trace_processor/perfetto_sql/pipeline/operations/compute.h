@@ -57,8 +57,6 @@ class Compute : public PlanOperation {
   void Lower(Lowering*, const PlanNode&) const override;
   void Serialize(PlanCodec&) override;
 
-  static base::Status BuildPlan(Compiler*, uint32_t);
-
   const OperationRegistration& registration() const override;
 
   std::vector<Item> items_;

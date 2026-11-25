@@ -54,8 +54,6 @@ class OrderBy : public PlanOperation {
   void Lower(Lowering*, const PlanNode&) const override;
   void Serialize(PlanCodec&) override;
 
-  static base::Status BuildPlan(Compiler*, uint32_t);
-
   const OperationRegistration& registration() const override;
 
   std::vector<SortKey> keys_;

@@ -19,17 +19,14 @@
 
 #include <string_view>
 
-#include "src/perfetto_sql/analysis/relation.h"
 #include "src/trace_processor/core/dataframe/dataframe.h"
 
 namespace perfetto::trace_processor::pipeline {
 
-// Lookup interface the compiler uses to resolve what a pipeline reads: the
-// relations semantic analysis can describe, and the dataframes a pipeline can
-// read directly.
-class Catalog : public perfetto_sql::analysis::Catalog {
+// Lookup interface for named dataframes referenced by Builder::ScanTable.
+class Catalog {
  public:
-  ~Catalog() override;
+  virtual ~Catalog();
 
   // Dataframe registered as `name`, or null.
   virtual const dataframe::Dataframe* FindDataframe(

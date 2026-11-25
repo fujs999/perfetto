@@ -34,6 +34,10 @@ source_set("pipeline") {
     "../../sqlite",
     "operations",
   ]
+  assert_no_deps = [
+    "../../../perfetto_sql/analysis",
+    "../../../perfetto_sql/syntaqlite",
+  ]
 }
 
 source_set("plan") {
@@ -45,8 +49,6 @@ source_set("plan") {
     "catalog.h",
     "column_pruning.cc",
     "column_pruning.h",
-    "compiler.cc",
-    "compiler.h",
     "expression.cc",
     "expression.h",
     "iterator.cc",
@@ -73,13 +75,15 @@ source_set("plan") {
   deps = [
     "../../../../gn:default_deps",
     "../../../base",
-    "../../../perfetto_sql/analysis",
-    "../../../perfetto_sql/syntaqlite",
     "../../containers",
     "../../core/common",
     "../../core/dataframe",
     "../../core/exec",
     "../../sqlite",
+  ]
+  assert_no_deps = [
+    "../../../perfetto_sql/analysis",
+    "../../../perfetto_sql/syntaqlite",
   ]
 }
 
@@ -96,6 +100,7 @@ source_set("test_catalog") {
     "../../core/dataframe",
     "../../sqlite",
     "../engine",
+    "../pipesql",
     "../schema",
     "operations",
   ]

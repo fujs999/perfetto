@@ -31,7 +31,6 @@ class StringPool;
 
 namespace perfetto::trace_processor::pipeline {
 
-class Compiler;
 class PlanCodec;
 
 // A value written in a query: a number or a string; an external literal, a
@@ -92,9 +91,6 @@ struct Literal {
   double double_value = 0;
   std::string text;
 };
-
-// Reads the number, optionally negated, or string at `expr`.
-base::StatusOr<Literal> CompileLiteral(Compiler*, uint32_t expr);
 
 // Casts the `count` literals `op` compares with for a column of storage `type`,
 // as the dataframe's filters cast them.

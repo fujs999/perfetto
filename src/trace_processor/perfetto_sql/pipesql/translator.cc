@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "src/trace_processor/perfetto_sql/pipeline/compiler.h"
+#include "src/trace_processor/perfetto_sql/pipesql/translator.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -33,10 +33,18 @@
 #include "src/perfetto_sql/syntaqlite/syntaqlite_perfetto.h"
 #include "src/trace_processor/core/common/storage_types.h"
 #include "src/trace_processor/perfetto_sql/pipeline/builder.h"
-#include "src/trace_processor/perfetto_sql/pipeline/operation_registry.h"
-#include "src/trace_processor/perfetto_sql/pipeline/pipeline_sql.h"
+#include "src/trace_processor/perfetto_sql/pipesql/stages.h"
 
-namespace perfetto::trace_processor::pipeline {
+namespace perfetto::trace_processor::pipesql {
+
+using pipeline::Builder;
+using pipeline::ColumnId;
+using pipeline::NameId;
+using pipeline::NamedColumn;
+using pipeline::PlanType;
+using pipeline::PreparedStatement;
+
+Catalog::~Catalog() = default;
 
 std::string SpanText(SyntaqliteParser* p, SyntaqliteTextSpan span) {
   // syntaqlite has no text for an empty span, such as the name `""`.
@@ -58,45 +66,47 @@ bool IsSpanPresent(SyntaqliteTextSpan span) {
   return span.length != 0 || syntaqlite_span_is_quoted(span);
 }
 
-base::StatusOr<ColumnId> Compiler::Resolve(NameId name, uint32_t at) const {
+Translator::Translator(SyntaqliteParser* p,
+                       const NodeSourceFn& source,
+                       const Catalog& c)
+    : p_(p), source_(source), catalog_(c) {}
+
+base::StatusOr<ColumnId> Translator::Resolve(NameId name, uint32_t at) const {
   return Resolve(std::nullopt, name, at);
 }
 
-Compiler::Compiler(SyntaqliteParser* p,
-                   const NodeSourceFn& source,
-                   const Catalog& c)
-    : p_(p), source_(source), catalog_(c) {}
-
-base::Status Compiler::Unsupported(uint32_t at, std::string_view what) const {
+base::Status Translator::Unsupported(uint32_t at, std::string_view what) const {
   return Err(at, Error::kUnsupported, what);
 }
 
-base::Status Compiler::Expected(uint32_t at, std::string_view what) const {
+base::Status Translator::Expected(uint32_t at, std::string_view what) const {
   return Err(at, Error::kExpected, what);
 }
 
-void Compiler::Append(NamedColumn column, uint32_t node, bool qualified_only) {
+void Translator::Append(NamedColumn column,
+                        uint32_t node,
+                        bool qualified_only) {
   scope_.row.push_back(
       {std::move(column), scope_.operation, node, qualified_only});
 }
 
-SqlSource Compiler::SourceForNode(uint32_t node) const {
+SqlSource Translator::SourceForNode(uint32_t node) const {
   return source_(node);
 }
 
-void Compiler::SetOperation(const char* operation) {
+void Translator::SetOperation(const char* operation) {
   scope_.operation = operation;
 }
 
-void Compiler::ReplaceRow(std::vector<RowColumn> row) {
+void Translator::ReplaceRow(std::vector<RowColumn> row) {
   scope_.row = std::move(row);
 }
 
-void Compiler::ExtendRow(std::vector<RowColumn> columns) {
+void Translator::ExtendRow(std::vector<RowColumn> columns) {
   scope_.row.insert(scope_.row.end(), columns.begin(), columns.end());
 }
 
-void Compiler::DropColumn(NameId name) {
+void Translator::DropColumn(NameId name) {
   scope_.row.erase(std::remove_if(scope_.row.begin(), scope_.row.end(),
                                   [&](const RowColumn& column) {
                                     return !column.qualified_only &&
@@ -106,14 +116,14 @@ void Compiler::DropColumn(NameId name) {
   RemoveAlias(name);
 }
 
-void Compiler::RenameColumn(size_t at, NameId name, uint32_t node) {
+void Translator::RenameColumn(size_t at, NameId name, uint32_t node) {
   RowColumn& column = scope_.row[at];
   column.column.name = name;
   column.operation = scope_.operation;
   column.node = node;
 }
 
-void Compiler::SetColumnValue(size_t at, ColumnId value, uint32_t node) {
+void Translator::SetColumnValue(size_t at, ColumnId value, uint32_t node) {
   RowColumn& column = scope_.row[at];
   column.column.id = value;
   column.operation = scope_.operation;
@@ -121,15 +131,15 @@ void Compiler::SetColumnValue(size_t at, ColumnId value, uint32_t node) {
   RemoveAlias(column.column.name);
 }
 
-void Compiler::ClearAliases() {
+void Translator::ClearAliases() {
   scope_.aliases.clear();
 }
 
-void Compiler::AddAlias(Alias alias) {
+void Translator::AddAlias(Alias alias) {
   scope_.aliases.push_back(std::move(alias));
 }
 
-void Compiler::ReplaceAliasColumns(
+void Translator::ReplaceAliasColumns(
     const std::vector<std::pair<ColumnId, ColumnId>>& replaced) {
   for (Alias& alias : scope_.aliases) {
     std::vector<RowColumn> columns;
@@ -146,81 +156,118 @@ void Compiler::ReplaceAliasColumns(
   }
 }
 
-base::Status Compiler::BuildOperation(uint32_t stage) {
+base::Status Translator::TranslateStage(uint32_t stage) {
   uint32_t tag = Node<SyntaqliteNode>(p_, stage)->tag;
-  const auto* registration = FindOperationBySyntax(tag);
-  if (!registration) {
-    // The grammar can accept a stage before anything lowers it.
-    std::string name;
-    switch (tag) {
-      case SYNTAQLITE_NODE_PERFETTO_INTERVAL_MERGE:
-        name = "INTERVAL MERGE";
-        break;
-      case SYNTAQLITE_NODE_PERFETTO_INTERVALS_FROM_EVENTS:
-        name = "INTERVALS FROM EVENTS";
-        break;
-      case SYNTAQLITE_NODE_PERFETTO_TREE_FIND: {
-        const auto* find = Node<SyntaqlitePerfettoTreeFind>(p_, stage);
-        if (find->join_type != SYNTAQLITE_JOIN_TYPE_INNER &&
-            find->join_type != SYNTAQLITE_JOIN_TYPE_LEFT) {
-          return source_(stage).AddTraceback(
-              0, base::ErrStatus("TREE FIND can only be preceded by LEFT"));
-        }
-        name = "TREE FIND";
-        break;
-      }
-      case SYNTAQLITE_NODE_PERFETTO_TREE_FOLD:
-        name = Node<SyntaqlitePerfettoTreeFold>(p_, stage)->kind ==
-                       SYNTAQLITE_PERFETTO_TREE_FOLD_KIND_CONTRACT
-                   ? "TREE CONTRACT"
-                   : "TREE ABSORB";
-        break;
-      case SYNTAQLITE_NODE_PERFETTO_TREE_PRUNE:
-        name = "TREE PRUNE";
-        break;
-      case SYNTAQLITE_NODE_PERFETTO_TREE_REPARENT:
-        name = "TREE REPARENT";
-        break;
-      case SYNTAQLITE_NODE_PERFETTO_TREE_MERGE_SIBLINGS:
-        name = "TREE MERGE SIBLINGS";
-        break;
-      case SYNTAQLITE_NODE_PERFETTO_TREE_MERGE_INTO_PARENT:
-        name = "TREE MERGE INTO PARENT";
-        break;
-      case SYNTAQLITE_NODE_PERFETTO_TREE_INVERT:
-        name = "TREE INVERT";
-        break;
-      case SYNTAQLITE_NODE_PERFETTO_TREE_EXPAND:
-        name = "TREE EXPAND";
-        break;
-      case SYNTAQLITE_NODE_PERFETTO_PIPE_JOIN: {
-        const auto* join = Node<SyntaqlitePerfettoPipeJoin>(p_, stage);
-        if (!syntaqlite_node_is_present(join->on_expr) &&
-            !syntaqlite_node_is_present(join->using_columns)) {
-          return source_(stage).AddTraceback(
-              0, base::ErrStatus("JOIN needs ON or USING to say which rows "
-                                 "match; a join of every row with every "
-                                 "other is not supported"));
-        }
-        name = "JOIN";
-        break;
-      }
-      default: {
-        std::string sql = source_(stage).sql();
-        name = sql.substr(0, sql.find_first_of(" \n"));
-        break;
-      }
-    }
-    return source_(stage).AddTraceback(
-        0, base::ErrStatus("%s is not supported yet", name.c_str()));
+  switch (tag) {
+    case SYNTAQLITE_NODE_PERFETTO_PIPE_SOURCE:
+      return TranslateFrom(this, stage);
+    case SYNTAQLITE_NODE_PERFETTO_PIPE_SELECT:
+      return TranslateSelect(this, stage);
+    case SYNTAQLITE_NODE_PERFETTO_PIPE_EXTEND:
+      return TranslateExtend(this, stage);
+    case SYNTAQLITE_NODE_PERFETTO_PIPE_DROP:
+      return TranslateDrop(this, stage);
+    case SYNTAQLITE_NODE_PERFETTO_PIPE_RENAME:
+      return TranslateRename(this, stage);
+    case SYNTAQLITE_NODE_PERFETTO_PIPE_SET:
+      return TranslateSet(this, stage);
+    case SYNTAQLITE_NODE_PERFETTO_PIPE_AS:
+      return TranslateAs(this, stage);
+    case SYNTAQLITE_NODE_PERFETTO_PIPE_WHERE:
+      return TranslateWhere(this, stage);
+    case SYNTAQLITE_NODE_PERFETTO_PIPE_AGGREGATE:
+      return TranslateAggregate(this, stage);
+    case SYNTAQLITE_NODE_PERFETTO_PIPE_DISTINCT:
+      return TranslateDistinct(this, stage);
+    case SYNTAQLITE_NODE_PERFETTO_PIPE_ORDER_BY:
+      return TranslateOrderBy(this, stage);
+    case SYNTAQLITE_NODE_PERFETTO_PIPE_LIMIT:
+      return TranslateLimit(this, stage);
+    case SYNTAQLITE_NODE_PERFETTO_TREE_ACCUMULATE:
+      return TranslateTreeAccumulate(this, stage);
+    case SYNTAQLITE_NODE_PERFETTO_TREE_KEY_PATHS:
+      return TranslateTreeKeyPaths(this, stage);
+    case SYNTAQLITE_NODE_PERFETTO_GRAPH_TREE:
+      return TranslateGraphTree(this, stage);
+    case SYNTAQLITE_NODE_PERFETTO_INTERVAL_INTERSECTION:
+      return TranslateIntervalIntersect(this, stage);
+    case SYNTAQLITE_NODE_PERFETTO_INTERVAL_FLATTEN:
+      return TranslateIntervalFlatten(this, stage);
+    case SYNTAQLITE_NODE_PERFETTO_INTERVAL_FILL_GAPS:
+      return TranslateIntervalFillGaps(this, stage);
+    default:
+      break;
   }
-  return registration->BuildPlan(this, stage);
+
+  // Grammar-accepted stages that do not yet have execution support.
+  std::string name;
+  switch (tag) {
+    case SYNTAQLITE_NODE_PERFETTO_INTERVAL_MERGE:
+      name = "INTERVAL MERGE";
+      break;
+    case SYNTAQLITE_NODE_PERFETTO_INTERVALS_FROM_EVENTS:
+      name = "INTERVALS FROM EVENTS";
+      break;
+    case SYNTAQLITE_NODE_PERFETTO_TREE_FIND: {
+      const auto* find = Node<SyntaqlitePerfettoTreeFind>(p_, stage);
+      if (find->join_type != SYNTAQLITE_JOIN_TYPE_INNER &&
+          find->join_type != SYNTAQLITE_JOIN_TYPE_LEFT) {
+        return source_(stage).AddTraceback(
+            0, base::ErrStatus("TREE FIND can only be preceded by LEFT"));
+      }
+      name = "TREE FIND";
+      break;
+    }
+    case SYNTAQLITE_NODE_PERFETTO_TREE_FOLD:
+      name = Node<SyntaqlitePerfettoTreeFold>(p_, stage)->kind ==
+                     SYNTAQLITE_PERFETTO_TREE_FOLD_KIND_CONTRACT
+                 ? "TREE CONTRACT"
+                 : "TREE ABSORB";
+      break;
+    case SYNTAQLITE_NODE_PERFETTO_TREE_PRUNE:
+      name = "TREE PRUNE";
+      break;
+    case SYNTAQLITE_NODE_PERFETTO_TREE_REPARENT:
+      name = "TREE REPARENT";
+      break;
+    case SYNTAQLITE_NODE_PERFETTO_TREE_MERGE_SIBLINGS:
+      name = "TREE MERGE SIBLINGS";
+      break;
+    case SYNTAQLITE_NODE_PERFETTO_TREE_MERGE_INTO_PARENT:
+      name = "TREE MERGE INTO PARENT";
+      break;
+    case SYNTAQLITE_NODE_PERFETTO_TREE_INVERT:
+      name = "TREE INVERT";
+      break;
+    case SYNTAQLITE_NODE_PERFETTO_TREE_EXPAND:
+      name = "TREE EXPAND";
+      break;
+    case SYNTAQLITE_NODE_PERFETTO_PIPE_JOIN: {
+      const auto* join = Node<SyntaqlitePerfettoPipeJoin>(p_, stage);
+      if (!syntaqlite_node_is_present(join->on_expr) &&
+          !syntaqlite_node_is_present(join->using_columns)) {
+        return source_(stage).AddTraceback(
+            0, base::ErrStatus("JOIN needs ON or USING to say which rows "
+                               "match; a join of every row with every "
+                               "other is not supported"));
+      }
+      name = "JOIN";
+      break;
+    }
+    default: {
+      std::string sql = source_(stage).sql();
+      name = sql.substr(0, sql.find_first_of(" \n"));
+      break;
+    }
+  }
+  return source_(stage).AddTraceback(
+      0, base::ErrStatus("%s is not supported yet", name.c_str()));
 }
 
-base::Status Compiler::Err(uint32_t at,
-                           Error error,
-                           std::string_view what,
-                           const std::string& detail) const {
+base::Status Translator::Err(uint32_t at,
+                             Error error,
+                             std::string_view what,
+                             const std::string& detail) const {
   struct Shape {
     const char* prefix;
     const char* suffix;
@@ -239,8 +286,7 @@ base::Status Compiler::Err(uint32_t at,
                          shape.suffix, detail.c_str()));
 }
 
-std::string Compiler::Origin(const RowColumn& column) const {
-  // A qualified name is something the user can write to pick this candidate.
+std::string Translator::Origin(const RowColumn& column) const {
   NameId name = column.column.name;
   for (const Alias& alias : scope_.aliases) {
     for (const RowColumn& aliased : alias.columns) {
@@ -259,7 +305,7 @@ std::string Compiler::Origin(const RowColumn& column) const {
   return "`" + std::string(column.operation) + " " + text + "`";
 }
 
-std::string Compiler::AmbiguousCandidates(
+std::string Translator::AmbiguousCandidates(
     const std::vector<const RowColumn*>& matches) const {
   std::string candidates;
   for (const RowColumn* match : matches) {
@@ -269,7 +315,7 @@ std::string Compiler::AmbiguousCandidates(
   return candidates;
 }
 
-const Compiler::Alias* Compiler::FindAlias(NameId name) const {
+const Translator::Alias* Translator::FindAlias(NameId name) const {
   for (const Alias& alias : scope_.aliases) {
     if (Same(alias.name, name)) {
       return &alias;
@@ -278,7 +324,7 @@ const Compiler::Alias* Compiler::FindAlias(NameId name) const {
   return nullptr;
 }
 
-std::optional<ColumnId> Compiler::FindColumn(
+std::optional<ColumnId> Translator::FindColumn(
     const std::vector<NamedColumn>& columns,
     NameId name) const {
   for (const NamedColumn& column : columns) {
@@ -289,7 +335,7 @@ std::optional<ColumnId> Compiler::FindColumn(
   return std::nullopt;
 }
 
-void Compiler::RemoveAlias(NameId name) {
+void Translator::RemoveAlias(NameId name) {
   scope_.aliases.erase(
       std::remove_if(
           scope_.aliases.begin(), scope_.aliases.end(),
@@ -297,14 +343,14 @@ void Compiler::RemoveAlias(NameId name) {
       scope_.aliases.end());
 }
 
-base::Status Compiler::NoSuchColumn(NameId name, uint32_t at) const {
+base::Status Translator::NoSuchColumn(NameId name, uint32_t at) const {
   if (FindAlias(name)) {
     return Expected(at, "a column, but '" + Text(name) + "' is a table alias");
   }
   return Err(at, Error::kNoSuchColumn, Text(name));
 }
 
-base::StatusOr<size_t> Compiler::FindInRow(NameId name, uint32_t at) const {
+base::StatusOr<size_t> Translator::FindInRow(NameId name, uint32_t at) const {
   std::vector<const RowColumn*> matches;
   size_t found = 0;
   for (size_t i = 0; i < scope_.row.size(); ++i) {
@@ -324,9 +370,9 @@ base::StatusOr<size_t> Compiler::FindInRow(NameId name, uint32_t at) const {
   return found;
 }
 
-base::Status Compiler::CheckListedOnce(std::vector<NameId>& seen,
-                                       NameId name,
-                                       uint32_t at) const {
+base::Status Translator::CheckListedOnce(std::vector<NameId>& seen,
+                                         NameId name,
+                                         uint32_t at) const {
   for (NameId other : seen) {
     if (Same(other, name)) {
       return Expected(at, "'" + Text(name) + "' to be listed only once");
@@ -336,9 +382,9 @@ base::Status Compiler::CheckListedOnce(std::vector<NameId>& seen,
   return base::OkStatus();
 }
 
-base::StatusOr<ColumnId> Compiler::Resolve(std::optional<NameId> qualifier,
-                                           NameId name,
-                                           uint32_t at) const {
+base::StatusOr<ColumnId> Translator::Resolve(std::optional<NameId> qualifier,
+                                             NameId name,
+                                             uint32_t at) const {
   if (!qualifier) {
     ASSIGN_OR_RETURN(size_t i, FindInRow(name, at));
     return scope_.row[i].column.id;
@@ -363,7 +409,7 @@ base::StatusOr<ColumnId> Compiler::Resolve(std::optional<NameId> qualifier,
              AmbiguousCandidates(matches));
 }
 
-base::StatusOr<ColumnId> Compiler::ResolveColumnExpr(uint32_t expr) {
+base::StatusOr<ColumnId> Translator::ResolveColumnExpr(uint32_t expr) {
   const auto* node = Node<SyntaqliteNode>(p_, expr);
   if (node->tag != SYNTAQLITE_NODE_COLUMN_REF) {
     return Unsupported(expr, "an expression other than a column");
@@ -379,9 +425,7 @@ base::StatusOr<ColumnId> Compiler::ResolveColumnExpr(uint32_t expr) {
   return Resolve(table, Name(ref.column), expr);
 }
 
-// Resolves an aggregate call like `SUM(column)` to one of the executor's
-// shared functions and the column it reads. Its output is left to the stage.
-base::StatusOr<Aggregate> Compiler::ResolveAggregate(uint32_t expr) {
+base::StatusOr<ResolvedAggregate> Translator::ResolveAggregate(uint32_t expr) {
   const auto* node = Node<SyntaqliteNode>(p_, expr);
   if (node->tag != SYNTAQLITE_NODE_FUNCTION_CALL) {
     return Expected(expr, "an aggregate like SUM(column)");
@@ -397,17 +441,17 @@ base::StatusOr<Aggregate> Compiler::ResolveAggregate(uint32_t expr) {
   if (syntaqlite_node_is_present(call.over_clause)) {
     return Unsupported(call.over_clause, "OVER");
   }
-  Aggregate aggregate;
+  ResolvedAggregate aggregate;
   if (function == "COUNT" && call.flags.bits.star) {
-    aggregate.function = Aggregate::Function::kCountStar;
+    aggregate.function = ResolvedAggregate::Function::kCountStar;
     return aggregate;
   }
   if (function == "SUM") {
-    aggregate.function = Aggregate::Function::kSum;
+    aggregate.function = ResolvedAggregate::Function::kSum;
   } else if (function == "MIN") {
-    aggregate.function = Aggregate::Function::kMin;
+    aggregate.function = ResolvedAggregate::Function::kMin;
   } else if (function == "MAX") {
-    aggregate.function = Aggregate::Function::kMax;
+    aggregate.function = ResolvedAggregate::Function::kMax;
   } else {
     return Unsupported(expr, "aggregate " + function);
   }
@@ -429,14 +473,14 @@ base::StatusOr<Aggregate> Compiler::ResolveAggregate(uint32_t expr) {
   return aggregate;
 }
 
-base::Status Compiler::CompilePipeline(uint32_t pipeline) {
+base::Status Translator::TranslatePipeline(uint32_t pipeline) {
   const auto& n = Node<SyntaqliteNode>(p_, pipeline)->perfetto_pipeline;
   if (syntaqlite_node_is_present(n.intersection)) {
-    RETURN_IF_ERROR(BuildOperation(n.intersection));
+    RETURN_IF_ERROR(TranslateStage(n.intersection));
   } else if (syntaqlite_node_is_present(n.graph)) {
-    RETURN_IF_ERROR(BuildOperation(n.graph));
+    RETURN_IF_ERROR(TranslateStage(n.graph));
   } else {
-    RETURN_IF_ERROR(BuildOperation(n.from));
+    RETURN_IF_ERROR(TranslateStage(n.from));
   }
   if (!syntaqlite_node_is_present(n.stages)) {
     return base::OkStatus();
@@ -444,12 +488,12 @@ base::Status Compiler::CompilePipeline(uint32_t pipeline) {
   const auto* stages = Node<SyntaqlitePerfettoPipeStageList>(p_, n.stages);
   uint32_t count = syntaqlite_list_count(stages);
   for (uint32_t i = 0; i < count; i++) {
-    RETURN_IF_ERROR(BuildOperation(syntaqlite_list_child_id(stages, i)));
+    RETURN_IF_ERROR(TranslateStage(syntaqlite_list_child_id(stages, i)));
   }
   return base::OkStatus();
 }
 
-std::vector<NamedColumn> Compiler::VisibleColumns() const {
+std::vector<NamedColumn> Translator::VisibleColumns() const {
   std::vector<NamedColumn> columns;
   for (const RowColumn& column : scope_.row) {
     if (!column.qualified_only) {
@@ -459,7 +503,7 @@ std::vector<NamedColumn> Compiler::VisibleColumns() const {
   return columns;
 }
 
-PreparedStatement Compiler::Finish() {
+PreparedStatement Translator::Finish() {
   std::vector<Builder::OutputColumn> outputs;
   std::vector<NamedColumn> visible = VisibleColumns();
   outputs.reserve(visible.size());
@@ -469,11 +513,11 @@ PreparedStatement Compiler::Finish() {
   return builder_.Finish(root_, outputs);
 }
 
-base::StatusOr<Compiler::Subpipeline> Compiler::CompileSubpipeline(
+base::StatusOr<Translator::Subpipeline> Translator::TranslateSubpipeline(
     uint32_t pipeline) {
   Scope outer = std::exchange(scope_, Scope{});
   Builder::Relation outer_root = root_;
-  base::Status status = CompilePipeline(pipeline);
+  base::Status status = TranslatePipeline(pipeline);
   Subpipeline out{root_, VisibleColumns()};
   scope_ = std::move(outer);
   root_ = outer_root;
@@ -481,13 +525,13 @@ base::StatusOr<Compiler::Subpipeline> Compiler::CompileSubpipeline(
   return out;
 }
 
-base::StatusOr<PreparedStatement> Compile(SyntaqliteParser* p,
-                                          uint32_t pipeline,
-                                          const NodeSourceFn& source,
-                                          const Catalog& catalog) {
-  Compiler compiler(p, source, catalog);
-  RETURN_IF_ERROR(compiler.CompilePipeline(pipeline));
-  return compiler.Finish();
+base::StatusOr<PreparedStatement> Translate(SyntaqliteParser* parser,
+                                            uint32_t pipeline,
+                                            const NodeSourceFn& source,
+                                            const Catalog& catalog) {
+  Translator translator(parser, source, catalog);
+  RETURN_IF_ERROR(translator.TranslatePipeline(pipeline));
+  return translator.Finish();
 }
 
-}  // namespace perfetto::trace_processor::pipeline
+}  // namespace perfetto::trace_processor::pipesql

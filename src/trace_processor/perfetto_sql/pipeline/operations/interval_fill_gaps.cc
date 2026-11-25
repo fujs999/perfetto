@@ -20,21 +20,12 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <string>
 #include <utility>
 #include <vector>
 
 #include "perfetto/base/logging.h"
-#include "perfetto/base/status.h"
-#include "perfetto/ext/base/status_macros.h"
-#include "perfetto/ext/base/status_or.h"
-#include "perfetto/ext/base/string_utils.h"
-#include "src/perfetto_sql/syntaqlite/syntaqlite_perfetto.h"
-#include "src/trace_processor/core/common/storage_types.h"
 #include "src/trace_processor/core/exec/interval_fill_gaps.h"
 #include "src/trace_processor/core/exec/pipeline.h"
-#include "src/trace_processor/perfetto_sql/pipeline/compiler.h"
-#include "src/trace_processor/perfetto_sql/pipeline/operations/scan.h"
 #include "src/trace_processor/perfetto_sql/pipeline/physical_plan.h"
 #include "src/trace_processor/perfetto_sql/pipeline/plan_serialization.h"
 
@@ -42,136 +33,7 @@ namespace perfetto::trace_processor::pipeline {
 namespace ex = core::exec;
 
 const OperationRegistration IntervalFillGaps::kRegistration{
-    SYNTAQLITE_NODE_PERFETTO_INTERVAL_FILL_GAPS, &BuildPlan,
-    OperationRegistration::Encoding{6, &MakeOperation<IntervalFillGaps>}};
-
-namespace {
-
-// The type of an output column. ts and dur are Int64, since lowering converts
-// them. Other columns get the type both sides convert to. Fillers can make
-// any column null, and Id columns cannot hold nulls, so Id becomes Uint32.
-// Returns nullopt if one side is a string and the other a number.
-std::optional<PlanType> OutputType(const PlanType& input,
-                                   const PlanType* background,
-                                   bool bounds) {
-  if (bounds) {
-    return PlanType(core::Int64{});
-  }
-  return background ? CommonType(input, *background) : input;
-}
-
-}  // namespace
-
-base::Status IntervalFillGaps::BuildPlan(Compiler* c, uint32_t stage) {
-  c->SetOperation("INTERVAL FILL GAPS");
-  const auto* n = Node<SyntaqlitePerfettoIntervalFillGaps>(c->parser(), stage);
-
-  NameId ts_name = c->Name("ts");
-  NameId dur_name = c->Name("dur");
-  auto is_bounds = [&](NameId name) {
-    return c->Same(name, ts_name) || c->Same(name, dur_name);
-  };
-  ASSIGN_OR_RETURN(ColumnId ts_col, c->Resolve(ts_name, stage));
-  ASSIGN_OR_RETURN(ColumnId dur_col, c->Resolve(dur_name, stage));
-  std::vector<Builder::Column> keys;
-  std::vector<NameId> per;
-  if (syntaqlite_node_is_present(n->per)) {
-    const auto* list =
-        Node<SyntaqlitePerfettoPerColumnList>(c->parser(), n->per);
-    for (uint32_t i = 0; i < syntaqlite_list_count(list); ++i) {
-      uint32_t col_id = syntaqlite_list_child_id(list, i);
-      NameId name =
-          c->Name(Node<SyntaqlitePerfettoPerColumn>(c->parser(), col_id)->name);
-      ASSIGN_OR_RETURN(ColumnId key, c->Resolve(name, col_id));
-      // A PER column listed again adds nothing to the grouping.
-      Builder::Column key_col{key};
-      if (std::find(keys.begin(), keys.end(), key_col) != keys.end()) {
-        continue;
-      }
-      keys.push_back(key_col);
-      per.push_back(name);
-    }
-  }
-
-  // The input is the plan so far. The background is added as a new scan.
-  Builder::Relation input = c->root();
-  ASSIGN_OR_RETURN(SourceRelation background,
-                   Scan::BuildRelation(c, n->background));
-  std::optional<ColumnId> bg_ts = c->FindColumn(background.columns, ts_name);
-  std::optional<ColumnId> bg_dur = c->FindColumn(background.columns, dur_name);
-  if (!bg_ts || !bg_dur) {
-    return c->Expected(n->background, std::string("the background to have a ") +
-                                          (bg_ts ? "dur" : "ts") + " column");
-  }
-  std::vector<Builder::Column> bg_keys;
-  for (NameId name : per) {
-    if (std::optional<ColumnId> key = c->FindColumn(background.columns, name)) {
-      bg_keys.push_back(Builder::Column{*key});
-    }
-  }
-  if (!bg_keys.empty() && bg_keys.size() != keys.size()) {
-    return c->Expected(n->background,
-                       "the background to have every PER column or none");
-  }
-
-  // Fillers take each column from the background column with the same name.
-  // Columns only reachable through an alias are not matched.
-  std::vector<Builder::FillGapsOutput> outputs;
-  std::vector<ColumnId> matched;
-  for (const Compiler::RowColumn& column : c->row()) {
-    ColumnId input_id = column.column.id;
-    bool bounds = input_id == ts_col || input_id == dur_col;
-    std::optional<ColumnId> bg_id;
-    if (!column.qualified_only && !bounds && !is_bounds(column.column.name)) {
-      bg_id = c->FindColumn(background.columns, column.column.name);
-    }
-    PlanType bg_type;
-    if (bg_id) {
-      bg_type = c->ColumnType(*bg_id);
-    }
-    std::optional<PlanType> type =
-        OutputType(c->ColumnType(input_id), bg_id ? &bg_type : nullptr, bounds);
-    if (!type) {
-      return c->Expected(n->background,
-                         "the background's '" + c->Text(column.column.name) +
-                             "' to hold the same kind of values as the "
-                             "input's");
-    }
-    if (bg_id) {
-      matched.push_back(*bg_id);
-    }
-    outputs.push_back(
-        {c->Text(column.column.name), *type, Builder::Column{input_id},
-         bg_id ? std::optional<Builder::Column>(Builder::Column{*bg_id})
-               : std::nullopt});
-  }
-  for (const NamedColumn& column : background.columns) {
-    if (!is_bounds(column.name) &&
-        std::find(matched.begin(), matched.end(), column.id) == matched.end()) {
-      return c->Expected(n->background, "the input to have the background's '" +
-                                            c->Text(column.name) + "'");
-    }
-  }
-  auto built = c->builder().IntervalFillGaps(
-      input, Builder::Column{ts_col}, Builder::Column{dur_col}, keys,
-      background.relation, Builder::Column{*bg_ts}, Builder::Column{*bg_dur},
-      bg_keys, outputs);
-  c->SetRoot(built.relation);
-
-  std::vector<Compiler::RowColumn> row;
-  std::vector<std::pair<ColumnId, ColumnId>> replaced;
-  row.reserve(c->row().size());
-  for (size_t i = 0; i < c->row().size(); ++i) {
-    Compiler::RowColumn out = c->row()[i];
-    replaced.emplace_back(out.column.id, built.columns[i].id);
-    out.column.id = built.columns[i].id;
-    row.push_back(std::move(out));
-  }
-  // Aliases still refer to their columns.
-  c->ReplaceRow(std::move(row));
-  c->ReplaceAliasColumns(replaced);
-  return base::OkStatus();
-}
+    6, &MakeOperation<IntervalFillGaps>};
 
 std::optional<uint32_t> IntervalFillGaps::Prune(std::vector<bool>* needed) {
   outputs_.erase(std::remove_if(outputs_.begin(), outputs_.end(),
