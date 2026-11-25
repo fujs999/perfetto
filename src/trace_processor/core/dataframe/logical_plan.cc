@@ -529,6 +529,107 @@ std::string RowsToString(const core::RowEstimate& in,
 
 }  // namespace
 
+double LogicalPlan::EstimatedCost() const {
+  static constexpr double kFixedCost = 5.0;
+  auto log_cost = [](uint32_t n, double factor) {
+    return n == 0 ? kFixedCost : factor * std::log2(static_cast<double>(n));
+  };
+  auto linear_cost = [](uint32_t n, double factor) {
+    return n == 0 ? kFixedCost : factor * static_cast<double>(n);
+  };
+  auto log_linear_cost = [](uint32_t n, double factor) {
+    if (n == 0) {
+      return kFixedCost;
+    }
+    double dn = static_cast<double>(n);
+    return factor * dn * std::log2(dn);
+  };
+
+  double cost = 0.0;
+  uint32_t current_rows = 0;
+  bool materialized = false;
+  auto ensure_materialized = [&]() {
+    if (!materialized) {
+      cost += 30.0 + linear_cost(current_rows, 10.0);
+      materialized = true;
+    }
+  };
+  for (const logical::Operation& op : ops) {
+    if (const auto* s = std::get_if<logical::Scan>(&op)) {
+      cost += 5.0;
+      current_rows = s->rows.estimated;
+    } else if (std::holds_alternative<logical::Empty>(op)) {
+      cost += 5.0;
+      current_rows = 0;
+    } else if (const auto* f = std::get_if<logical::Filter>(&op)) {
+      if (f->op.Is<In>()) {
+        cost += 1000.0;
+      } else if (!f->op.IsAnyOf<NullOp>()) {
+        cost += 5.0;
+      }
+      if (std::holds_alternative<logical::BinarySearch>(f->strategy)) {
+        cost +=
+            f->storage.Is<Id>() ? 20.0 : log_cost(f->rows_in.estimated, 10.0);
+      } else if (std::holds_alternative<logical::SetIdSortedSearch>(
+                     f->strategy)) {
+        cost += 20.0;
+      } else if (std::holds_alternative<logical::SmallValueLookup>(
+                     f->strategy)) {
+        cost += 10.0;
+      } else {
+        ensure_materialized();
+        if (!f->nullability.Is<NonNull>()) {
+          cost += linear_cost(f->rows_in.estimated, 15.0);
+        }
+        if (f->op.IsAnyOf<NullOp>()) {
+          cost += linear_cost(f->rows_in.estimated, 5.0);
+        } else if (f->op.Is<In>()) {
+          cost += linear_cost(f->estimated_rows_after_null_prune, 10.0);
+        } else if (f->storage.Is<String>()) {
+          cost += linear_cost(f->estimated_rows_after_null_prune, 15.0);
+        } else {
+          cost += linear_cost(f->estimated_rows_after_null_prune, 5.0);
+        }
+      }
+      current_rows = f->rows_out.estimated;
+    } else if (const auto* idx = std::get_if<logical::IndexFilter>(&op)) {
+      for (const auto& p : idx->predicates) {
+        if (p.op.Is<In>()) {
+          cost += 1000.0 + linear_cost(p.rows_out.estimated, 5.0);
+        } else {
+          cost += 5.0 + log_cost(p.rows_in.estimated, 10.0);
+        }
+        current_rows = p.rows_out.estimated;
+      }
+      cost += linear_cost(current_rows, 2.0);
+      materialized = true;
+    } else if (const auto* d = std::get_if<logical::Distinct>(&op)) {
+      ensure_materialized();
+      cost += linear_cost(d->rows_in.estimated, 10.0) *
+              static_cast<double>(std::max<size_t>(1, d->cols.size()));
+      current_rows = d->rows_out.estimated;
+    } else if (std::holds_alternative<logical::Reverse>(op)) {
+      ensure_materialized();
+      cost += linear_cost(current_rows, 2.0);
+    } else if (const auto* sort = std::get_if<logical::Sort>(&op)) {
+      ensure_materialized();
+      cost += log_linear_cost(sort->rows.estimated, 15.0);
+      current_rows = sort->rows.estimated;
+    } else if (const auto* mm = std::get_if<logical::MinMax>(&op)) {
+      ensure_materialized();
+      cost += linear_cost(mm->rows_in.estimated, 7.0);
+      current_rows = mm->rows_out.estimated;
+    } else if (const auto* l = std::get_if<logical::Limit>(&op)) {
+      cost += 10.0;
+      current_rows = l->rows_out.estimated;
+    } else if (std::holds_alternative<logical::Output>(op)) {
+      ensure_materialized();
+      cost += linear_cost(current_rows, 2.0);
+    }
+  }
+  return cost;
+}
+
 std::string LogicalPlan::ToString() const {
   std::string res;
   for (const auto& op : ops) {

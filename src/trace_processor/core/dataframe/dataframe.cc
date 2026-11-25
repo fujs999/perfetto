@@ -16,9 +16,12 @@
 
 #include "src/trace_processor/core/dataframe/dataframe.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -29,14 +32,18 @@
 #include "perfetto/ext/base/status_macros.h"
 #include "perfetto/ext/base/status_or.h"
 #include "src/trace_processor/containers/string_pool.h"
+#include "src/trace_processor/core/common/filter_kernels.h"
+#include "src/trace_processor/core/common/null_types.h"
+#include "src/trace_processor/core/common/storage_types.h"
 #include "src/trace_processor/core/dataframe/bytecode_lowering.h"
 #include "src/trace_processor/core/dataframe/logical_plan.h"
 #include "src/trace_processor/core/dataframe/query_plan.h"
 #include "src/trace_processor/core/dataframe/specs.h"
-#include "src/trace_processor/core/dataframe/typed_cursor.h"
 #include "src/trace_processor/core/dataframe/types.h"
 #include "src/trace_processor/core/interpreter/bytecode_to_string.h"
+#include "src/trace_processor/core/util/bit_vector.h"
 #include "src/trace_processor/core/util/ops.h"
+#include "src/trace_processor/core/util/slab.h"
 
 namespace perfetto::trace_processor::core::dataframe {
 namespace {
@@ -142,7 +149,7 @@ base::StatusOr<Dataframe::QueryPlan> Dataframe::PlanQuery(
   return QueryPlan(BytecodeLowering::Lower(logical, columns_, indexes_));
 }
 
-base::StatusOr<LogicalPlan> Dataframe::PlanQueryLogicalForTesting(
+base::StatusOr<LogicalPlan> Dataframe::PlanQueryLogical(
     std::vector<FilterSpec>& filter_specs,
     const std::vector<DistinctSpec>& distinct_specs,
     const std::vector<SortSpec>& sort_specs,
@@ -203,23 +210,106 @@ void Dataframe::Clear() {
 base::StatusOr<Index> Dataframe::BuildIndex(const uint32_t* columns_start,
                                             const uint32_t* columns_end) const {
   std::vector<uint32_t> cols(columns_start, columns_end);
-  std::vector<SortSpec> sorts;
-  sorts.reserve(cols.size());
-  for (const auto& col : cols) {
-    sorts.push_back(SortSpec{col, SortDirection::kAscending});
+  struct KeyColumn {
+    StorageType type{Id{}};
+    const void* data = nullptr;
+    const BitVector* nulls = nullptr;
+    bool sparse = false;
+    Slab<uint32_t> popcount;
+  };
+  std::vector<KeyColumn> keys;
+  keys.reserve(cols.size());
+  for (uint32_t col_idx : cols) {
+    const Column& col = *column_ptrs_[col_idx];
+    KeyColumn key;
+    key.type = col.storage.type();
+    key.data = col.storage.untyped_data();
+    key.nulls = col.null_storage.MaybeGetNullBitVector();
+    const auto& n = col.null_storage.nullability();
+    key.sparse = n.Is<SparseNull>() || n.Is<SparseNullWithPopcountAlways>() ||
+                 n.Is<SparseNullWithPopcountUntilFinalization>();
+    if (key.sparse) {
+      key.popcount = key.nulls->PrefixPopcount();
+    }
+    keys.push_back(std::move(key));
   }
 
-  // Heap allocate to avoid potential stack overflows due to large cursor
-  // object.
-  auto c = std::make_unique<TypedCursor>(this, std::vector<FilterSpec>(),
-                                         std::move(sorts));
-  c->ExecuteUnchecked();
+  std::vector<uint32_t> permutation(row_count_);
+  std::iota(permutation.begin(), permutation.end(), uint32_t{0});
 
-  std::vector<uint32_t> permutation;
-  permutation.reserve(row_count_);
-  for (; !c->Eof(); c->Next()) {
-    permutation.push_back(c->RowIndex());
-  }
+  const StringPool* pool = string_pool_;
+  auto compare_col = [pool](const KeyColumn& k, uint32_t a, uint32_t b) -> int {
+    bool a_valid = !k.nulls || k.nulls->is_set(a);
+    bool b_valid = !k.nulls || k.nulls->is_set(b);
+    if (!a_valid || !b_valid) {
+      if (a_valid == b_valid) {
+        return 0;
+      }
+      return a_valid ? 1 : -1;
+    }
+    uint32_t ia = k.sparse ? filter::IndexToStorageIndex<SparseNull>(
+                                 a, k.nulls, k.popcount.data())
+                           : a;
+    uint32_t ib = k.sparse ? filter::IndexToStorageIndex<SparseNull>(
+                                 b, k.nulls, k.popcount.data())
+                           : b;
+    switch (k.type.index()) {
+      case StorageType::GetTypeIndex<Id>():
+        return ia < ib ? -1 : (ia > ib ? 1 : 0);
+      case StorageType::GetTypeIndex<Uint32>(): {
+        uint32_t va = static_cast<const uint32_t*>(k.data)[ia];
+        uint32_t vb = static_cast<const uint32_t*>(k.data)[ib];
+        return va < vb ? -1 : (va > vb ? 1 : 0);
+      }
+      case StorageType::GetTypeIndex<Int32>(): {
+        int32_t va = static_cast<const int32_t*>(k.data)[ia];
+        int32_t vb = static_cast<const int32_t*>(k.data)[ib];
+        return va < vb ? -1 : (va > vb ? 1 : 0);
+      }
+      case StorageType::GetTypeIndex<Int64>(): {
+        int64_t va = static_cast<const int64_t*>(k.data)[ia];
+        int64_t vb = static_cast<const int64_t*>(k.data)[ib];
+        return va < vb ? -1 : (va > vb ? 1 : 0);
+      }
+      case StorageType::GetTypeIndex<Double>(): {
+        double va = static_cast<const double*>(k.data)[ia];
+        double vb = static_cast<const double*>(k.data)[ib];
+        bool na = std::isnan(va);
+        bool nb = std::isnan(vb);
+        if (na || nb) {
+          return na == nb ? 0 : (na ? -1 : 1);
+        }
+        return va < vb ? -1 : (va > vb ? 1 : 0);
+      }
+      case StorageType::GetTypeIndex<String>(): {
+        StringPool::Id sa = static_cast<const StringPool::Id*>(k.data)[ia];
+        StringPool::Id sb = static_cast<const StringPool::Id*>(k.data)[ib];
+        if (sa == sb) {
+          return 0;
+        }
+        if (sa.is_null() || sb.is_null()) {
+          return sa.is_null() ? -1 : 1;
+        }
+        auto va = pool->Get(sa);
+        auto vb = pool->Get(sb);
+        return va < vb ? -1 : (vb < va ? 1 : 0);
+      }
+      default:
+        PERFETTO_FATAL("Unsupported storage type");
+    }
+  };
+
+  std::sort(permutation.begin(), permutation.end(),
+            [&](uint32_t a, uint32_t b) {
+              for (const KeyColumn& k : keys) {
+                int cmp = compare_col(k, a, b);
+                if (cmp != 0) {
+                  return cmp < 0;
+                }
+              }
+              return a < b;
+            });
+
   return Index(std::move(cols),
                std::make_shared<std::vector<uint32_t>>(std::move(permutation)));
 }
