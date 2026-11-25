@@ -37,6 +37,7 @@
 #include "src/trace_processor/core/exec/operator.h"
 #include "src/trace_processor/core/exec/param_value.h"
 #include "src/trace_processor/core/exec/row_batch.h"
+#include "src/trace_processor/core/exec/run_held.h"
 #include "src/trace_processor/core/util/bit_vector.h"
 #include "src/trace_processor/core/util/range.h"
 #include "src/trace_processor/core/util/slab.h"
@@ -92,6 +93,9 @@ std::unique_ptr<OperatorState> IndexScan::MakeState(Context& context) const {
                               column.storage.untyped_data(), nulls,
                               state->popcounts[i].data(), pool_});
   }
+  if (!searches_.empty() && !whole_key_) {
+    state->in_range.emplace(state.get());
+  }
   return state;
 }
 
@@ -108,11 +112,11 @@ base::Span<const uint32_t> IndexScan::Find(State& s) const {
     const Equality& eq = equalities_[i];
     PERFETTO_DCHECK(eq.param < s.context->params().size());
     const ParamValue& cast = values[eq.param];
-    if (cast.value.validity == CastFilterValueResult::kNoneMatch) {
+    if (cast.validity == CastFilterValueResult::kNoneMatch) {
       entries.e = entries.b;
       break;
     }
-    if (cast.value.validity == CastFilterValueResult::kAllMatch) {
+    if (cast.validity == CastFilterValueResult::kAllMatch) {
       one_key = false;
       continue;
     }
@@ -124,7 +128,7 @@ base::Span<const uint32_t> IndexScan::Find(State& s) const {
           CastFilterValueResult::Value(pool_->Get(cast.string_id).c_str()),
           entries);
     } else {
-      entries = filter::SearchIndexEqual(column, cast.value.value, entries);
+      entries = filter::SearchIndexEqual(column, cast.value, entries);
     }
   }
   if (searches_.empty() || entries.empty()) {
@@ -141,14 +145,17 @@ base::Span<const uint32_t> IndexScan::Find(State& s) const {
   }
   auto rows = static_cast<uint32_t>(permutation_->size());
   Range range = searches_.Find(*s.context, {0, rows});
-  s.in_range.clear();
+  if (!s.in_range) {
+    s.in_range.emplace(&s);
+  }
+  s.in_range->clear();
   for (const uint32_t* it = entries.b; it != entries.e; ++it) {
     if (*it >= range.b && *it < range.e) {
-      s.in_range.push_back(*it);
+      s.in_range->push_back(*it);
     }
   }
-  return base::Span<const uint32_t>(s.in_range.data(),
-                                    s.in_range.data() + s.in_range.size());
+  return base::Span<const uint32_t>(s.in_range->data(),
+                                    s.in_range->data() + s.in_range->size());
 }
 
 bool IndexScan::GetData(RowBatch& out, OperatorState& state) const {

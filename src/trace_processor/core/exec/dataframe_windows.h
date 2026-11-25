@@ -55,7 +55,16 @@ class DataframeWindows {
   void Init(const std::vector<std::shared_ptr<const dataframe::Column>>&);
 
   // Points `out` at rows [from, from + count), all kept.
-  void Fill(uint32_t from, uint32_t count, RowBatch& out);
+  PERFETTO_ALWAYS_INLINE void Fill(uint32_t from,
+                                   uint32_t count,
+                                   RowBatch& out) {
+    // Only the windows move: the views stay as they were lent.
+    for (ColumnView& view : lent_) {
+      view.set_start(from);
+    }
+    out.SetColumns(lent_, buffers_);
+    out.SetRowCount(count);
+  }
 
   // Fills `out` with copies of the values at `rows`, in buffers taken from
   // `context`. A column with no storage of its own becomes stored Uint32s,
@@ -109,6 +118,7 @@ class RangeReader {
     uint32_t count = std::min(kMaxBatchRows, range_.e - next_);
     windows_.Fill(next_, count, out);
     next_ += count;
+    out.SetLast(next_ == range_.e);
     return true;
   }
 
@@ -120,8 +130,6 @@ class RangeReader {
   Range range_{0, 0};
   uint32_t next_ = 0;
   ReadDirection direction_ = ReadDirection::kForwards;
-  // From kMaxBatchRows - 1 down to 0: the last `count` reverse a batch.
-  std::array<uint32_t, kMaxBatchRows> descending_;
 };
 
 // Reads a list of a dataframe's rows, in list order, a batch at a time. Each
@@ -153,6 +161,7 @@ class RowListReader {
     windows_.Gather(base::Span<const uint32_t>(next_, next_ + count), *context_,
                     out);
     next_ += count;
+    out.SetLast(next_ == end_);
     return true;
   }
 

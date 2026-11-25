@@ -77,6 +77,9 @@ class Selection {
   // Keeps the batch rows `rows`, which are kept already, in the order given.
   void Reorder(base::Span<const uint32_t> rows);
 
+  // Reverses the order of the rows kept.
+  void Reverse();
+
   // Keeps `count` of the rows kept, from the `first`.
   void KeepRange(uint32_t first, uint32_t count);
 

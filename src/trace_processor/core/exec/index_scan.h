@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "perfetto/ext/base/span.h"
@@ -79,7 +80,9 @@ class IndexScan final : public Source {
     // By equality: the column as filter::SearchIndexEqual takes it.
     std::vector<filter::IndexColumn> columns;
     // The entries in the sorted searches' range, when they can't be cut.
-    Held<std::vector<uint32_t>> in_range{this};
+    // Constructed only when needed so simple index scans register no Held
+    // state.
+    std::optional<Held<std::vector<uint32_t>>> in_range;
     bool searched = false;
   };
 

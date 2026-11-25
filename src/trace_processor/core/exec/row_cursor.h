@@ -56,23 +56,38 @@ class RowCursor {
     in_place_ = nullptr;
     current_ = nullptr;
     current_row_ = 0;
+    exhausted_ = false;
     return Pull();
   }
 
   // Moves to the next row, pulling a new batch if this one is exhausted. At
   // eof it stays put and keeps returning false.
-  bool Next() {
-    if (index_ == size_) {
+  PERFETTO_ALWAYS_INLINE bool Next() {
+    if (PERFETTO_UNLIKELY(index_ == size_)) {
       return false;
     }
     if (++index_ != size_) {
       Locate();
       return true;
     }
+    if (PERFETTO_LIKELY(exhausted_)) {
+      return false;
+    }
     return Pull();
   }
 
   bool eof() const { return index_ == size_; }
+
+  // Whether the current row is the first of its batch.
+  bool first_in_batch() const { return index_ == 0; }
+
+  // Whether the last batch pulled was marked as the source's final batch
+  // (clean EOF, so status() is guaranteed ok when eof() is reached).
+  bool exhausted() const { return exhausted_; }
+
+  // Whether the source may serve rows in place (which can vary column view
+  // kinds from batch to batch).
+  bool may_be_in_place() const { return may_be_in_place_; }
 
   base::Status status() const { return source_.status(*state_); }
 
@@ -84,7 +99,10 @@ class RowCursor {
   }
 
   // The batch the current row is in.
-  const RowBatch& batch() const { return current_ ? *current_ : scratch_; }
+  PERFETTO_ALWAYS_INLINE const RowBatch& batch() const {
+    PERFETTO_DCHECK(current_);
+    return *current_;
+  }
   // Which of the rows batch() keeps the current row is. Not for rows read in
   // place (see Source::InPlace).
   uint32_t row() const {
@@ -102,7 +120,7 @@ class RowCursor {
 
   // Finds where the current row is held.
   PERFETTO_ALWAYS_INLINE void Locate() {
-    if (in_place_) {
+    if (PERFETTO_UNLIKELY(in_place_ != nullptr)) {
       uint32_t at = placed_ + index_;
       current_ = in_place_->batches[in_place_->batch[at]];
       current_row_ = in_place_->row[at];
@@ -128,6 +146,8 @@ class RowCursor {
   // Where the current row is held.
   const RowBatch* current_ = nullptr;
   uint32_t current_row_ = 0;
+  bool may_be_in_place_ = false;
+  bool exhausted_ = false;
 };
 
 }  // namespace perfetto::trace_processor::core::exec
