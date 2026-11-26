@@ -1,0 +1,113 @@
+// Copyright (C) 2026 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+.pf-flamegraph-diff-legend {
+  display: flex;
+  align-items: center;
+  align-self: center;
+  gap: 4px;
+  padding-right: 8px;
+  font-size: var(--pf-font-size-s);
+  color: var(--pf-color-text-muted);
+  user-select: none;
+
+  // A canvas one pixel high, stretched into a color scale.
+  &__scale {
+    width: 96px;
+    height: 10px;
+    border-radius: 2px;
+  }
+}
+
+.pf-flamegraph-diff-table {
+  margin: 4px 0 0 -6px;
+  border-collapse: separate;
+  border-spacing: 6px 3px;
+  cursor: text;
+
+  th,
+  td {
+    padding: 2px 8px;
+    vertical-align: top;
+    white-space: nowrap;
+
+    &:first-child {
+      padding-left: 0;
+      padding-right: 4px;
+    }
+  }
+
+  th {
+    font-weight: 600;
+    text-align: left;
+  }
+
+  thead th,
+  td {
+    text-align: right;
+  }
+
+  thead th {
+    color: var(--pf-color-text-muted);
+  }
+
+  td {
+    font-variant-numeric: tabular-nums;
+  }
+
+  &__current {
+    background: color-mix(in srgb, var(--pf-color-primary) 9%, transparent);
+    border-radius: 3px;
+  }
+
+  &__baseline {
+    background: color-mix(in srgb, var(--pf-color-warning) 11%, transparent);
+    border-radius: 3px;
+  }
+
+  thead &__delta {
+    border-bottom: 1px solid var(--pf-color-border-secondary);
+  }
+
+  &__change--grew {
+    color: var(--pf-color-danger);
+  }
+
+  &__change--shrank {
+    color: var(--pf-color-success);
+  }
+
+  &__sub {
+    margin-top: 1px;
+    font-size: var(--pf-font-size-s);
+    font-weight: 400;
+    color: var(--pf-color-text-muted);
+
+    &--grew {
+      color: color-mix(
+        in srgb,
+        var(--pf-color-danger) 65%,
+        var(--pf-color-text-muted)
+      );
+    }
+
+    &--shrank {
+      color: color-mix(
+        in srgb,
+        var(--pf-color-success) 65%,
+        var(--pf-color-text-muted)
+      );
+    }
+  }
+}
